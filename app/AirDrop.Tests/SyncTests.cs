@@ -267,7 +267,7 @@ public class SyncTests
         Assert.NotEqual(t1, t2); // a substituted certificate changes the transcript (and almost surely the code)
     }
 
-    [Fact]
+    [WindowsFact]
     public void PeerStore_PersistsAndProtectsKeys()
     {
         using var dir = new TempDir();

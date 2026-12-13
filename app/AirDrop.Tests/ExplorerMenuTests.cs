@@ -156,7 +156,7 @@ public class ExplorerMenuTests
         finally { LocalFree(p); }
     }
 
-    [Theory]
+    [WindowsTheory]
     [InlineData(@"C:\a.txt")]
     [InlineData(@"C:\Program Files\NitroDrop\NitroDrop.exe")]
     [InlineData(@"C:\")]
@@ -218,7 +218,7 @@ public class ExplorerMenuTests
         Assert.Throws<ArgumentException>(() => ExplorerMenu.BuildCommand(" "));
     }
 
-    [Theory]
+    [WindowsTheory]
     [InlineData(@"C:\Users\Emre Can\Masaüstü\çiğdem şükür.jpg")]
     [InlineData(@"D:\a.txt")]
     [InlineData(@"\\nas\paylaşım\klasör adı")]

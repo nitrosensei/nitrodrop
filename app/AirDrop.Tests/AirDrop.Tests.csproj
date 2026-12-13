@@ -27,8 +27,10 @@
   <ItemGroup>
     <ProjectReference Include="..\AirDrop.Core\AirDrop.Core.csproj" />
     <ProjectReference Include="..\Nitro.Continuity\Nitro.Continuity.csproj" />
+    <ProjectReference Include="..\Nitro.Continuity.Linux\Nitro.Continuity.Linux.csproj" />
     <ProjectReference Include="..\Nitro.Sync\Nitro.Sync.csproj" />
     <ProjectReference Include="..\Nitro.Awdl\Nitro.Awdl.csproj" />
+    <ProjectReference Include="..\NitroDrop.Linux\NitroDrop.Linux.csproj" />
   </ItemGroup>
 
   <!-- The UI adapter is plain .NET (no WPF types); compile it here so it is tested on net10.0 without the WPF app. -->

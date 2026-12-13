@@ -30,6 +30,11 @@ public sealed class AirDropServerOptions
     public byte[]? RecordData { get; init; }
     /// <summary>Decides on an incoming /Ask. Null = decline everything.</summary>
     public Func<AskRequest, CancellationToken, Task<bool>>? AskHandler { get; init; }
+    /// <summary>
+    /// When set, /Discover reveals us only to senders it accepts (e.g. "paired devices only"); everyone else gets the
+    /// empty answer of "Receiving Off". Null = everyone (subject to <see cref="Discoverable"/>).
+    /// </summary>
+    public Func<IPEndPoint, bool>? DiscoverFilter { get; init; }
     /// <summary>How long an accepted Ask authorizes an /Upload from the same IP.</summary>
     public TimeSpan UploadWindow { get; init; } = TimeSpan.FromMinutes(5);
     public long? MaxUploadBytes { get; init; }
@@ -63,6 +68,7 @@ public sealed class AirDropServer : IAsyncDisposable
     public string MediaCapabilitiesJson { get; set; }
     public byte[]? RecordData { get; set; }
     public Func<AskRequest, CancellationToken, Task<bool>>? AskHandler { get; set; }
+    public Func<IPEndPoint, bool>? DiscoverFilter { get; set; }
     public bool IsAdvertising => _registration != null;
 
     public AirDropServer(AirDropServerOptions options)
@@ -74,6 +80,7 @@ public sealed class AirDropServer : IAsyncDisposable
         MediaCapabilitiesJson = options.MediaCapabilitiesJson;
         RecordData = options.RecordData;
         AskHandler = options.AskHandler;
+        DiscoverFilter = options.DiscoverFilter;
     }
 
     public async Task StartAsync(CancellationToken ct = default)
@@ -151,7 +158,7 @@ public sealed class AirDropServer : IAsyncDisposable
     private async Task<HttpResponse> HandleDiscover(HttpRequest req, CancellationToken ct)
     {
         await ReadPlistBody(req, ct); // may carry SenderRecordData (contacts-only mode, unsupported)
-        if (!Discoverable) return PlistResponse([]);
+        if (!Discoverable || (DiscoverFilter is { } filter && !filter(req.RemoteEndPoint))) return PlistResponse([]);
         var d = new Dictionary<string, object>
         {
             [AirDropConstants.ReceiverMediaCapabilities] = Encoding.UTF8.GetBytes(MediaCapabilitiesJson),

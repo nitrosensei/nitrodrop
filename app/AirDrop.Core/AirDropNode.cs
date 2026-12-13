@@ -29,6 +29,8 @@ public sealed class AirDropNodeOptions
     public TimeSpan RediscoverInterval { get; init; } = TimeSpan.FromSeconds(20);
     public TimeSpan DiscoverTimeout { get; init; } = TimeSpan.FromSeconds(5);
     public Action<string>? Log { get; init; }
+    /// <summary>See <see cref="AirDropServerOptions.DiscoverFilter"/>; changeable later with <see cref="AirDropNode.DiscoverFilter"/>.</summary>
+    public Func<System.Net.IPEndPoint, bool>? DiscoverFilter { get; init; }
 }
 
 /// <summary>A discovered and /Discover-ed peer.</summary>
@@ -89,11 +91,20 @@ public sealed class AirDropNode : IAsyncDisposable
         _identity = options.Identity;
         _receiving = options.Receiving;
         _compatible = options.CompatibleMediaFormats;
+        _discoverFilter = options.DiscoverFilter;
     }
 
     public AirDropIdentity Identity => _identity;
     public bool Receiving => _receiving;
     public int Port => _server?.Port ?? 0;
+    /// <summary>Who /Discover reveals us to (null = everyone while receiving).</summary>
+    public Func<System.Net.IPEndPoint, bool>? DiscoverFilter
+    {
+        get => _discoverFilter;
+        set { _discoverFilter = value; if (_server != null) _server.DiscoverFilter = value; }
+    }
+    private Func<System.Net.IPEndPoint, bool>? _discoverFilter;
+
     public IReadOnlyList<NodePeer> Peers => _peers.Values.Select(t => t.Peer).OfType<NodePeer>().ToList();
 
     public async Task StartAsync(CancellationToken ct = default)
@@ -130,6 +141,7 @@ public sealed class AirDropNode : IAsyncDisposable
         Advertise = _receiving,
         MediaCapabilitiesJson = MediaCapabilities.For(_compatible),
         AskHandler = HandleAskAsync,
+        DiscoverFilter = _discoverFilter,
         Certificate = _o.Certificate,
         EnableMdns = true,
         MdnsPort = _o.MdnsPort,

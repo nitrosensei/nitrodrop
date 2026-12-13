@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!-- /usr/share/polkit-1/actions/org.angoraos.nitrodrop.policy -->
+<policyconfig>
+  <vendor>Nitrobyte</vendor>
+  <vendor_url>https://nitrobyte.com.tr</vendor_url>
+  <action id="org.angoraos.nitrodrop.radyo">
+    <description>Use the Wi-Fi card for iPhone and Mac sharing</description>
+    <description xml:lang="tr">iPhone ve Mac ile paylaşım için Wi-Fi kartını kullan</description>
+    <message>Authentication is required to let NitroDrop use the Wi-Fi card</message>
+    <message xml:lang="tr">NitroDrop'un Wi-Fi kartını kullanabilmesi için kimlik doğrulaması gerekiyor</message>
+    <icon_name>angora-nitrodrop</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+    <!-- The helper runs as the unprivileged user angora-drop and asks polkit about its clients. -->
+    <annotate key="org.freedesktop.policykit.owner">unix-user:angora-drop</annotate>
+  </action>
+</policyconfig>

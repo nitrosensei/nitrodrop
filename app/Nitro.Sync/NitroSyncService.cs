@@ -41,10 +41,22 @@ public sealed class NitroSyncOptions
     public IUrlOpener? UrlOpener { get; set; }
     public IAppLauncher? AppLauncher { get; set; }
     public Action<string>? Log { get; set; }
+    /// <summary>Extra DNS-SD TXT entries ("key=value") on our _nitrosync._tcp record, e.g. AngoraOS capabilities.</summary>
+    public IReadOnlyList<string>? ExtraTxt { get; set; }
 }
 
 public sealed record SyncPeerInfo(string DeviceId, string Name, bool IsPaired, bool IsOnline, DeviceState? State,
-    DateTimeOffset? LastSeen, string? LastError);
+    DateTimeOffset? LastSeen, string? LastError)
+{
+    /// <summary>Where the peer's sync server is now (null while offline).</summary>
+    public System.Net.IPEndPoint? EndPoint { get; init; }
+    /// <summary>Every address the peer's host announced while online (A + AAAA).</summary>
+    public IReadOnlyList<System.Net.IPAddress> Addresses { get; init; } = [];
+    /// <summary>The peer's DNS-SD TXT pairs while online.</summary>
+    public IReadOnlyDictionary<string, string> Txt { get; init; } = new Dictionary<string, string>();
+    /// <summary>The pinned certificate fingerprint (SHA-256 hex of the DER) once paired.</summary>
+    public string? CertSha256 { get; init; }
+}
 
 public enum LinkSource { Peer, Ios, Extension }
 
@@ -156,7 +168,7 @@ public sealed class NitroSyncService : IAsyncDisposable, ISyncHost
         try { _server.Start(_o.Port); }
         catch (System.Net.Sockets.SocketException) when (_o.Port != 0) { _server.Start(0); } // port taken: fall back to random
 
-        _discovery = new SyncDiscovery(_binding, _o.MdnsPort, _store.DeviceId, _o.Log);
+        _discovery = new SyncDiscovery(_binding, _o.MdnsPort, _store.DeviceId, _o.Log, _o.ExtraTxt);
         _discovery.Changed += OnDiscovery;
         await _discovery.StartAsync(_o.DeviceName, (ushort)_server.Port, AirDropHostName());
 
@@ -489,7 +501,13 @@ public sealed class NitroSyncService : IAsyncDisposable, ISyncHost
     }
 
     private SyncPeerInfo Info(PeerSlot s) =>
-        new(s.DeviceId, s.Name, _store.Find(s.DeviceId) != null, s.Discovered != null, s.State, s.LastSeen, s.LastError);
+        new(s.DeviceId, s.Name, _store.Find(s.DeviceId) != null, s.Discovered != null, s.State, s.LastSeen, s.LastError)
+        {
+            EndPoint = s.Discovered?.EndPoint,
+            Addresses = s.Discovered?.Addresses ?? [],
+            Txt = s.Discovered?.Txt ?? new Dictionary<string, string>(),
+            CertSha256 = _store.Find(s.DeviceId)?.CertSha256,
+        };
 
     private void Raise(PeerSlot s)
     {
@@ -564,8 +582,26 @@ public sealed class NitroSyncService : IAsyncDisposable, ISyncHost
         }
     }
 
+    /// <summary>Largest response <see cref="CallAsync"/> accepts (apps' own endpoints, e.g. Müzik's manifest).</summary>
+    public const int MaxCallResponse = 64 * 1024 * 1024;
+
+    /// <summary>
+    /// A signed request to a paired peer under <see cref="SyncProtocol.Prefix"/> (pinned TLS, RequestAuth headers), for
+    /// apps that define their own endpoints on top of Nitro.Sync (AngoraOS Müzik: /muzik/*). Returns status + body.
+    /// </summary>
+    public async Task<(int Status, byte[] Body)> CallAsync(string deviceId, string method, string path, byte[] body,
+        string? contentType, TimeSpan timeout, CancellationToken ct)
+    {
+        if (!path.StartsWith('/') || path.Contains("..", StringComparison.Ordinal) || path.Contains('\\'))
+            throw new ArgumentException("path must be absolute under " + SyncProtocol.Prefix, nameof(path));
+        var m = new HttpMethod(method.ToUpperInvariant());
+        var (status, resp, _) = await SendSignedAsync(deviceId, m, SyncProtocol.Prefix + path, body, timeout, ct, null, contentType, MaxCallResponse);
+        return (status, resp);
+    }
+
     private async Task<(int status, byte[] body, string? etag)> SendSignedAsync(string deviceId, HttpMethod method, string path,
-        byte[] body, TimeSpan timeout, CancellationToken ct, string? ifNoneMatch = null)
+        byte[] body, TimeSpan timeout, CancellationToken ct, string? ifNoneMatch = null, string? contentType = null,
+        int maxResponse = StateLimits.MaxStateBytes)
     {
         var peer = _store.Find(deviceId) ?? throw new InvalidOperationException("Cihaz eşleştirilmemiş");
         if (!_peers.TryGetValue(deviceId, out var s) || s.Discovered == null) throw new InvalidOperationException("Cihaz çevrim dışı");
@@ -582,7 +618,7 @@ public sealed class NitroSyncService : IAsyncDisposable, ISyncHost
             client = s.Client;
         }
         var key = _store.KeyOf(peer);
-        try { return await client.SendSignedAsync(method, path, body, DeviceId, key, peer.DeviceId, ifNoneMatch, timeout, ct); }
+        try { return await client.SendSignedAsync(method, path, body, DeviceId, key, peer.DeviceId, ifNoneMatch, timeout, ct, contentType, maxResponse); }
         finally { CryptographicOperations.ZeroMemory(key); }
     }
 

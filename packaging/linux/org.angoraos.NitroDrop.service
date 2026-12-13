@@ -1,0 +1,5 @@
+# /usr/share/dbus-1/services/org.angoraos.NitroDrop.service — D-Bus activation hands off to the systemd user unit.
+[D-BUS Service]
+Name=org.angoraos.NitroDrop
+Exec=/usr/lib/angora-drop/angora-drop oturum
+SystemdService=angora-drop.service

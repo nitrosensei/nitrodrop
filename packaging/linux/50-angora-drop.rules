@@ -1,0 +1,10 @@
+// /usr/share/polkit-1/rules.d/50-angora-drop.rules — the NitroDrop Wi-Fi helper (system user angora-drop, no login
+// session) may hand the Wi-Fi card over from NetworkManager and back ("nmcli device set wlan0 managed no|yes") while the
+// iPhone link runs. Nothing else.
+polkit.addRule(function(action, subject) {
+    if (subject.user == "angora-drop" &&
+        (action.id == "org.freedesktop.NetworkManager.network-control" ||
+         action.id == "org.freedesktop.NetworkManager.settings.modify.system")) {
+        return polkit.Result.YES;
+    }
+});

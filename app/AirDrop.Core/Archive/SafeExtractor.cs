@@ -111,7 +111,9 @@ public sealed class SafeExtractor
 
     private static string SanitizeComponent(string part)
     {
-        var invalid = Path.GetInvalidFileNameChars();
+        // Windows' reserved set on every OS (Linux would accept ':' or '?'), so a received name is the same everywhere
+        // and still opens when the file later travels on to a Windows PC.
+        const string invalid = "<>:\"/\\|?*";
         var chars = part.Select(c => c < 0x20 || invalid.Contains(c) ? '_' : c).ToArray();
         var s = new string(chars).TrimEnd('.', ' '); // Windows silently strips these
         if (s.Length == 0 || s == "..") s = "_";

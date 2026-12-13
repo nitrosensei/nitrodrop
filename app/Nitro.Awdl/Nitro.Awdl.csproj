@@ -6,6 +6,8 @@
        radio + Wintun which only load when used). net10.0-windows adds the WinRT BLE advertiser. -->
   <PropertyGroup>
     <TargetFrameworks>net10.0;net10.0-windows10.0.22621.0</TargetFrameworks>
+    <!-- Linux builds (angora-drop, tests on AngoraOS): only the portable target; the WinRT one needs Windows SDK packs. -->
+    <TargetFrameworks Condition="'$(OS)' != 'Windows_NT'">net10.0</TargetFrameworks>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
@@ -21,6 +23,7 @@
     <None Include="LICENSE-OWLY.txt" CopyToOutputDirectory="PreserveNewest" />
     <Compile Remove="Ble\BleAirDropAdvertiser.cs" Condition="'$(TargetFramework)' == 'net10.0'" />
     <InternalsVisibleTo Include="AirDrop.Tests" />
+    <InternalsVisibleTo Include="angora-drop" />
   </ItemGroup>
 
   <!-- wintun.dll is never copied into build outputs or packages (its "Prebuilt Binaries License" is not OSI, and the

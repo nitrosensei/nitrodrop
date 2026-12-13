@@ -1,0 +1,46 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- angora-drop: NitroDrop as a Linux system service (AngoraOS). One self-contained binary, three roles:
+         angora-drop            session daemon (systemd user unit): AirDrop/NitroDrop LAN node(s), Nitro.Sync pairing,
+                                D-Bus API org.angoraos.NitroDrop on the session bus, notifications, clipboard
+         angora-drop radyo      privileged AWDL radio helper (systemd system unit, socket-activated, CAP_NET_ADMIN/RAW,
+                                polkit-checked): monitor interface + TUN "awdl0" + Nitro.Awdl host
+         angora-drop yetenek    prints what this machine's Wi-Fi/Bluetooth can do for AirDrop
+       Publish: dotnet publish -c Release -r linux-x64 (self-contained single file, see packaging/linux/). -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <AssemblyName>angora-drop</AssemblyName>
+    <RootNamespace>NitroDrop.Linux</RootNamespace>
+    <InvariantGlobalization>false</InvariantGlobalization>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <Version>0.9.0</Version>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(RuntimeIdentifier)' != ''">
+    <SelfContained>true</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <DebugType>none</DebugType>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Tmds.DBus.Protocol" Version="0.95.2" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\AirDrop.Core\AirDrop.Core.csproj" />
+    <ProjectReference Include="..\Nitro.Sync\Nitro.Sync.csproj" />
+    <ProjectReference Include="..\Nitro.Awdl\Nitro.Awdl.csproj" />
+    <ProjectReference Include="..\Nitro.Continuity.Linux\Nitro.Continuity.Linux.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="AirDrop.Tests" />
+  </ItemGroup>
+
+</Project>

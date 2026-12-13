@@ -1,0 +1,18 @@
+# NitroDrop for AngoraOS — session daemon (D-Bus org.angoraos.NitroDrop). Copyright (c) 2026 Nitrobyte.
+# Install: /usr/lib/systemd/user/angora-drop.service. Started by the AngoraOS session (oturum-ici: `systemctl --user start
+# angora-drop.service` right after dbus-update-activation-environment, so WAYLAND_DISPLAY reaches wl-clipboard), or on
+# demand by D-Bus activation (org.angoraos.NitroDrop.service).
+[Unit]
+Description=NitroDrop (yakındaki aygıtlarla dosya paylaşımı)
+Documentation=file:///usr/share/doc/angora-drop/linux.md
+
+[Service]
+Type=notify
+BusName=org.angoraos.NitroDrop
+ExecStart=/usr/lib/angora-drop/angora-drop oturum
+Restart=on-failure
+RestartSec=3
+# The bundled .NET runtime needs no globalization data beyond libicu76.
+Environment=DOTNET_gcServer=0
+Environment=DOTNET_TieredPGO=0
+NoNewPrivileges=yes

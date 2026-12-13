@@ -33,6 +33,8 @@ public enum RadioFailureKind
     /// <summary>The Wintun adapter could not be created, configured or did not come up.</summary>
     Network,
     Other,
+    /// <summary>Linux: no Wi-Fi card, or the card cannot do what AirDrop needs (monitor mode with ACKs on 6/44/149).</summary>
+    Unsupported,
 }
 
 public sealed record RadioPeer(string Mac, string Name, sbyte? Rssi = null);

@@ -64,14 +64,29 @@ public sealed class RadioHostServer(IRadioStack stack, RadioHostServerOptions op
 
         using var life = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var parent = options.ParentExited ?? Task.Delay(Timeout.Infinite, life.Token);
+        if (!await AcceptAsync(pipe, parent, life.Token).ConfigureAwait(false))
+        {
+            await pipe.DisposeAsync().ConfigureAwait(false);
+            await stack.StopAsync().ConfigureAwait(false);
+            return parent.IsCompleted ? RadioHostExit.ParentExited : RadioHostExit.NoClient;
+        }
+        return await ServeConnectedAsync(pipe, parent, life, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Serves one already connected and authorised client over any duplex stream (the Linux helper hands in a Unix
+    /// socket it checked with SO_PEERCRED + polkit), then stops the stack. The stream is disposed.
+    /// </summary>
+    public async Task<RadioHostExit> ServeConnectedAsync(Stream connected, Task? parentExited = null, CancellationToken ct = default)
+    {
+        using var life = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        return await ServeConnectedAsync(connected, parentExited ?? Task.Delay(Timeout.Infinite, life.Token), life, ct).ConfigureAwait(false);
+    }
+
+    private async Task<RadioHostExit> ServeConnectedAsync(Stream pipe, Task parent, CancellationTokenSource life, CancellationToken ct)
+    {
         try
         {
-            if (!await AcceptAsync(pipe, parent, life.Token).ConfigureAwait(false))
-            {
-                await pipe.DisposeAsync().ConfigureAwait(false);
-                return parent.IsCompleted ? RadioHostExit.ParentExited : RadioHostExit.NoClient;
-            }
-
             await using var channel = _channel = new RadioPipeChannel(pipe);
             try { await channel.WriteAsync(RadioMessage.Hello(Environment.ProcessId), life.Token).ConfigureAwait(false); }
             catch (IOException)

@@ -65,15 +65,17 @@ internal sealed class SyncClient : IDisposable
 
     /// <summary>Signed request from a paired device.</summary>
     public Task<(int status, byte[] body, string? etag)> SendSignedAsync(HttpMethod method, string pathAndQuery, byte[] body,
-        string myId, byte[] key, string targetId, string? ifNoneMatch, TimeSpan timeout, CancellationToken ct)
+        string myId, byte[] key, string targetId, string? ifNoneMatch, TimeSpan timeout, CancellationToken ct,
+        string? contentType = null, int maxResponse = StateLimits.MaxStateBytes)
     {
         var headers = RequestAuth.Headers(myId, key, method.Method, pathAndQuery, body, targetId);
         if (ifNoneMatch != null) headers["If-None-Match"] = ifNoneMatch;
-        return SendAsync(method, pathAndQuery, body, headers, timeout, ct);
+        return SendAsync(method, pathAndQuery, body, headers, timeout, ct, contentType, maxResponse);
     }
 
     public async Task<(int status, byte[] body, string? etag)> SendAsync(HttpMethod method, string pathAndQuery, byte[]? body,
-        Dictionary<string, string>? headers, TimeSpan timeout, CancellationToken ct)
+        Dictionary<string, string>? headers, TimeSpan timeout, CancellationToken ct,
+        string? contentType = null, int maxResponse = StateLimits.MaxStateBytes)
     {
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         cts.CancelAfter(timeout);
@@ -82,10 +84,10 @@ internal sealed class SyncClient : IDisposable
             Version = HttpVersion.Version11,
             VersionPolicy = HttpVersionPolicy.RequestVersionExact,
         };
-        if (body is { Length: > 0 } || method == HttpMethod.Post)
+        if (body is { Length: > 0 } || method == HttpMethod.Post || method == HttpMethod.Put)
         {
             req.Content = new ByteArrayContent(body ?? []);
-            req.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+            req.Content.Headers.ContentType = MediaTypeHeaderValue.Parse(string.IsNullOrWhiteSpace(contentType) ? "application/json" : contentType);
         }
         if (headers != null)
             foreach (var (k, v) in headers) req.Headers.TryAddWithoutValidation(k, v);
@@ -93,8 +95,8 @@ internal sealed class SyncClient : IDisposable
         {
             using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token);
             var len = resp.Content.Headers.ContentLength;
-            if (len > StateLimits.MaxStateBytes) throw new SyncException("response too large");
-            var bytes = await ReadLimitedAsync(await resp.Content.ReadAsStreamAsync(cts.Token), StateLimits.MaxStateBytes, cts.Token);
+            if (len > maxResponse) throw new SyncException("response too large");
+            var bytes = await ReadLimitedAsync(await resp.Content.ReadAsStreamAsync(cts.Token), maxResponse, cts.Token);
             return ((int)resp.StatusCode, bytes, resp.Headers.ETag?.ToString());
         }
         catch (HttpRequestException e) when (e.InnerException is AuthenticationException)

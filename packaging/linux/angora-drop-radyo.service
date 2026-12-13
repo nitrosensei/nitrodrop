@@ -1,0 +1,27 @@
+# NitroDrop iPhone/Mac link — Wi-Fi helper (started by angora-drop-radyo.socket, exits after 60 s idle).
+# Every client is checked with SO_PEERCRED + polkit action org.angoraos.nitrodrop.radyo (active local session: yes).
+# Not root: the system user "angora-drop" (sysusers.d/angora-drop.conf) with only CAP_NET_ADMIN + CAP_NET_RAW — enough
+# to put the Wi-Fi card into the iPhone link mode (nl80211 via iw, ip link, TUN awdl0, raw 802.11 socket). NetworkManager
+# lets it release/retake the card through rules.d/50-angora-drop.rules.
+[Unit]
+Description=NitroDrop Wi-Fi yardımcısı (iPhone ve Mac bağlantısı)
+Requires=angora-drop-radyo.socket
+After=NetworkManager.service bluetooth.service
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/angora-drop/angora-drop radyo
+User=angora-drop
+Group=angora-drop
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+DeviceAllow=/dev/net/tun rw
+RestrictAddressFamilies=AF_UNIX AF_PACKET AF_NETLINK AF_INET AF_INET6

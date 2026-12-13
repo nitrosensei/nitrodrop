@@ -1,0 +1,2 @@
+# /usr/lib/sysusers.d/angora-drop.conf — the unprivileged user of the NitroDrop Wi-Fi helper (angora-drop-radyo.service).
+u angora-drop - "NitroDrop Wi-Fi yardimcisi" /nonexistent /usr/sbin/nologin

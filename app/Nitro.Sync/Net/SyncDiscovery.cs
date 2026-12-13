@@ -7,6 +7,9 @@ namespace Nitro.Sync.Net;
 
 public sealed record DiscoveredPeer(string DeviceId, string Name, ushort Port, IReadOnlyList<IPAddress> Addresses)
 {
+    /// <summary>The peer's DNS-SD TXT pairs (v, id, name and whatever else it advertises, e.g. AngoraOS "cap").</summary>
+    public IReadOnlyDictionary<string, string> Txt { get; init; } = new Dictionary<string, string>();
+
     /// <summary>LAN IPv4 first (no scope-id trouble), then global/ULA IPv6, then link-local.</summary>
     public IPEndPoint EndPoint
     {
@@ -36,9 +39,12 @@ internal sealed class SyncDiscovery : IAsyncDisposable
 
     public event Action<IReadOnlyList<DiscoveredPeer>>? Changed;
 
-    public SyncDiscovery(NetworkBinding binding, int mdnsPort, string selfId, Action<string>? log)
+    private readonly IReadOnlyList<string> _extraTxt;
+
+    public SyncDiscovery(NetworkBinding binding, int mdnsPort, string selfId, Action<string>? log, IReadOnlyList<string>? extraTxt = null)
     {
         _selfId = selfId;
+        _extraTxt = extraTxt ?? [];
         _mdns = new MdnsService(binding, mdnsPort) { Log = log };
     }
 
@@ -53,7 +59,8 @@ internal sealed class SyncDiscovery : IAsyncDisposable
             ServiceType = SyncProtocol.ServiceType,
             HostName = hostName,
             Port = port,
-            Txt = [$"v={SyncProtocol.Version}", $"id={_selfId}", $"name={Truncate(name, 60)}"],
+            Txt = [$"v={SyncProtocol.Version}", $"id={_selfId}", $"name={Truncate(name, 60)}",
+                   .. _extraTxt.Where(t => t.Contains('=') && !t.StartsWith("v=") && !t.StartsWith("id=") && !t.StartsWith("name="))],
         };
         _ = _mdns.RegisterAsync(_reg, _cts.Token).ContinueWith(_ => { }, TaskScheduler.Default);
         _loop = Task.Run(() => BrowseLoop(_cts.Token));
@@ -107,13 +114,14 @@ internal sealed class SyncDiscovery : IAsyncDisposable
             var id = i.Txt.TryGetValue("id", out var tid) && tid.Length > 0 ? tid : i.InstanceName;
             if (id.Equals(_selfId, StringComparison.OrdinalIgnoreCase) || !live.Contains(i.InstanceName)) continue;
             var name = i.Txt.TryGetValue("name", out var n) && n.Length > 0 ? n : i.HostName.TrimEnd('.');
-            now[id] = new DiscoveredPeer(id, name, i.Port, i.Addresses);
+            now[id] = new DiscoveredPeer(id, name, i.Port, i.Addresses) { Txt = i.Txt };
         }
         bool changed;
         lock (this)
         {
             changed = now.Count != _last.Count || now.Any(kv => !_last.TryGetValue(kv.Key, out var o)
-                || o.Port != kv.Value.Port || o.Name != kv.Value.Name || !o.Addresses.SequenceEqual(kv.Value.Addresses));
+                || o.Port != kv.Value.Port || o.Name != kv.Value.Name || !o.Addresses.SequenceEqual(kv.Value.Addresses)
+                || o.Txt.Count != kv.Value.Txt.Count || o.Txt.Any(t => !kv.Value.Txt.TryGetValue(t.Key, out var v) || v != t.Value));
             if (changed) _last = now;
         }
         if (changed) Changed?.Invoke(now.Values.ToList());

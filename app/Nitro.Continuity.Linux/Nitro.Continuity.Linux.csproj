@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- BlueZ transport for iPhone continuity on Linux (AngoraOS / Debian 13): device selection over the org.bluez
+       ObjectManager, ANCS/AMS GATT clients over GattCharacteristic1, MAP (MAS client, MNS server) and PBAP over RFCOMM /
+       GOEP-L2CAP sockets handed out by bluetoothd (Profile1.NewConnection fd passing), calls via ANCS and, when present,
+       PipeWire's HFP telephony service. Protocol logic stays in Nitro.Continuity; this layer only moves bytes.
+       Plain net10.0 (builds anywhere, runs on Linux), NativeAOT-friendly: low-level Tmds.DBus.Protocol, no reflection. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <IsAotCompatible>true</IsAotCompatible>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Nitro.Continuity\Nitro.Continuity.csproj" />
+    <PackageReference Include="Tmds.DBus.Protocol" Version="0.95.2" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="AirDrop.Tests" />
+  </ItemGroup>
+
+</Project>

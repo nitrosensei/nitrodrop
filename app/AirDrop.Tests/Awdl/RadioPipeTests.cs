@@ -118,7 +118,7 @@ public class RadioPipeTests
         Assert.Null(await ch.ReadAsync());
     }
 
-    [Fact]
+    [WindowsFact]
     public async Task NamedPipe_StartStop_RoundTrip_AndHostEndsWhenAppLeaves()
     {
         var stack = new FakeStack();
@@ -160,7 +160,7 @@ public class RadioPipeTests
         Assert.True(stack.Stops > stopsBefore);
     }
 
-    [Fact]
+    [WindowsFact]
     public async Task NamedPipe_StartFailure_ReportsKind_AndQuitEndsHost()
     {
         var stack = new FakeStack { FailWith = new RadioStackException(RadioFailureKind.DriverMissing, "no device interface") };
@@ -183,7 +183,7 @@ public class RadioPipeTests
         Assert.False(client.IsConnected);
     }
 
-    [Fact]
+    [WindowsFact]
     public async Task Host_Exits_WithoutClient_OnParentExit_AndWhenNameTaken()
     {
         var (_, noClient) = Serve(new FakeStack(), TestPipe(), connectTimeout: TimeSpan.FromMilliseconds(300));
@@ -204,7 +204,7 @@ public class RadioPipeTests
         Assert.True(stack.Stops >= 1);
     }
 
-    [Fact]
+    [WindowsFact]
     public async Task Host_RefusesUnexpectedClientProcess()
     {
         var pipe = TestPipe();
@@ -216,7 +216,7 @@ public class RadioPipeTests
         Assert.Equal(RadioHostExit.NoClient, await run.WaitAsync(Timeout));
     }
 
-    [Fact]
+    [WindowsFact]
     public async Task Client_RefusesPipeServedBySomeoneElse()
     {
         var pipe = TestPipe();

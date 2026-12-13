@@ -6,6 +6,8 @@
   <Project Path="Nitro.Awdl/Nitro.Awdl.csproj" />
   <Project Path="Nitro.Continuity.Probe/Nitro.Continuity.Probe.csproj" />
   <Project Path="Nitro.Continuity/Nitro.Continuity.csproj" />
+  <Project Path="Nitro.Continuity.Linux/Nitro.Continuity.Linux.csproj" />
+  <Project Path="NitroDrop.Linux/NitroDrop.Linux.csproj" />
   <Project Path="Nitro.Continuity.Windows/Nitro.Continuity.Windows.csproj" />
   <Project Path="Nitro.PhoneLineProbe/Nitro.PhoneLineProbe.csproj" />
   <Project Path="Nitro.Radio.Host/Nitro.Radio.Host.csproj" />

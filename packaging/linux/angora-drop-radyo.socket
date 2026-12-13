@@ -1,0 +1,14 @@
+# NitroDrop iPhone/Mac link — privileged Wi-Fi helper socket. Copyright (c) 2026 Nitrobyte.
+# Install: /usr/lib/systemd/system/angora-drop-radyo.socket ; `systemctl enable angora-drop-radyo.socket`.
+[Unit]
+Description=NitroDrop Wi-Fi yardımcısı soketi
+
+[Socket]
+ListenStream=/run/angora-drop/radyo.sock
+SocketMode=0666
+DirectoryMode=0755
+Accept=no
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

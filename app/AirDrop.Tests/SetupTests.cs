@@ -247,7 +247,7 @@ public class SetupTests
     [InlineData("{current}", "{current}")]
     public void Command_line_quoting(string arg, string expected) => Assert.Equal(expected, CommandLine.Quote(arg));
 
-    [Fact]
+    [WindowsFact]
     public void Quoting_round_trips_through_CommandLineToArgvW()
     {
         var args = new[] { "--setup-helper", "a b", "x\"y", @"C:\Program Files\NitroDrop\", @"tail\\", "", "ğüşİöç" };
@@ -317,7 +317,7 @@ public class SetupTests
 
     // ---------------- helper protocol ----------------
 
-    [Fact]
+    [WindowsFact]
     public void Helper_request_round_trips_through_the_command_line()
     {
         var req = new HelperRequest
@@ -476,7 +476,7 @@ public class SetupTests
         Assert.True(cert.NotAfter > DateTime.Now.AddYears(20));
     }
 
-    [Fact]
+    [WindowsFact]
     public void Signing_a_pe_embeds_our_signature_without_changing_its_catalog_hash()
     {
         var dir = Path.Combine(Path.GetTempPath(), "airdrop-win-tests", Guid.NewGuid().ToString("N"));
