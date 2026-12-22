@@ -230,19 +230,27 @@ public sealed class DropService : IAsyncDisposable
         _ = ApplySettingsAsync();
     }
 
-    /// <summary>Is the default route on a Wi-Fi interface? (/proc/net/route + /sys/class/net/X/phy80211)</summary>
-    internal static bool WifiIsInternet(string routeTable = "/proc/net/route")
+    /// <summary>
+    /// Must the Wi-Fi card stay free for the internet? Only a default route over something else (cable, USB tethering)
+    /// says no. Without any route the card may be about to join a network (login, wake from sleep, a new place): holding
+    /// it then kept the computer offline. (/proc/net/route + /sys/class/net/X/phy80211)
+    /// </summary>
+    internal static bool WifiIsInternet(string routeTable = "/proc/net/route", Func<string, bool>? isWifi = null)
     {
+        isWifi ??= dev => Directory.Exists($"/sys/class/net/{dev}/phy80211");
+        bool other = false;
         try
         {
             foreach (var line in File.ReadLines(routeTable).Skip(1))
             {
                 var f = line.Split('\t', StringSplitOptions.RemoveEmptyEntries);
-                if (f.Length > 2 && f[1] == "00000000" && Directory.Exists($"/sys/class/net/{f[0].Trim()}/phy80211")) return true;
+                if (f.Length <= 2 || f[1] != "00000000") continue;
+                if (isWifi(f[0].Trim())) return true;
+                other = true;
             }
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
-        return false;
+        return !other;
     }
 
     private AirDropIdentity NewIdentity() => new()

@@ -38,7 +38,8 @@ public sealed class LinuxAwdlRadioStack : IRadioStack
     private PacketSocketRadio? _radio;
     private TunPacketSink? _sink;
     private AwdlHost? _host;
-    private BlueZAdvertiser? _ble;
+    private CancellationTokenSource? _bleStop;
+    private Task _bleTask = Task.CompletedTask;
     private Timer? _statsTimer;
     private ulong _statsSeen;
 
@@ -117,12 +118,9 @@ public sealed class LinuxAwdlRadioStack : IRadioStack
             await WaitTunUpAsync(mac.LinkLocal(), ct);
 
             // Wake-up advert for iPhones/Macs (they only look for AWDL peers after a BLE AirDrop advert).
-            _ble = new BlueZAdvertiser(log);
-            try { await _ble.StartAsync(ct); }
-            catch (Exception e) when (e is not OperationCanceledException)
-            {
-                log($"BLE advert unavailable: {e.Message} (Apple devices still find us while their share sheet is open)");
-            }
+            // In the background: a slow bluetoothd once held the whole link back for 10 s.
+            _bleStop = new CancellationTokenSource();
+            _bleTask = AdvertiseAsync(_bleStop.Token);
             log($"ready: {TunName} {mac.LinkLocal()}");
             _statsSeen = 0;
             _statsTimer = new Timer(_ => LogStats(final: false), null, TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(10));
@@ -134,6 +132,26 @@ public sealed class LinuxAwdlRadioStack : IRadioStack
             throw;
         }
         finally { _gate.Release(); }
+    }
+
+    /// <summary>Keeps the wake-up advert registered until canceled; tries again on a fresh connection when BlueZ does not answer.</summary>
+    private async Task AdvertiseAsync(CancellationToken ct)
+    {
+        for (int attempt = 1; !ct.IsCancellationRequested; attempt++)
+        {
+            await using var ble = new BlueZAdvertiser(_log);
+            try
+            {
+                await ble.StartAsync(ct).ConfigureAwait(false);
+                while (ble.Active) await Task.Delay(1000, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) { return; }
+            catch (Exception e)
+            {
+                _log($"BLE advert attempt {attempt}: {e.Message} (Apple devices still find us while their share sheet is open)");
+            }
+            try { await Task.Delay(attempt < 4 ? 1500 : 10_000, ct).ConfigureAwait(false); } catch (OperationCanceledException) { return; }
+        }
     }
 
     /// <summary>Best card: a known-good owly driver first, then any capable one. Throws Unsupported with the Turkish reason.</summary>
@@ -310,7 +328,7 @@ public sealed class LinuxAwdlRadioStack : IRadioStack
     private async Task TearDownAsync()
     {
         if (_statsTimer is { } timer) { _statsTimer = null; await timer.DisposeAsync(); LogStats(final: true); }
-        if (_ble is { } ble) { _ble = null; await ble.DisposeAsync(); }
+        if (_bleStop is { } bs) { _bleStop = null; bs.Cancel(); await _bleTask; bs.Dispose(); }
         if (_host is { } host) { _host = null; await host.DisposeAsync(); }
         if (_sink is { } sink) { _sink = null; sink.Dispose(); }
         if (_radio is { } radio) { _radio = null; await radio.DisposeAsync(); }

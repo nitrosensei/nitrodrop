@@ -212,6 +212,9 @@ public sealed class LinuxContinuityService : IContinuityService
             using var reg = ct.Register(() => _ = Quiet(_bluez.CancelPairingAsync(dev.Path)));
             // Nothing of ours may be dialling the phone meanwhile: one pending Connect makes Pair fail at once.
             _reconnect?.Cancel();
+            // With Pairable off the controller is not bondable: Pair succeeds, but BlueZ keeps no key and forgets the phone
+            // at the first disconnect.
+            if (BluetoothAdapterOf(dev.Path) is { } bondAdapter) await EnsureBondableAsync(bondAdapter).ConfigureAwait(false);
             await CancelPendingConnectAsync(dev.Path).ConfigureAwait(false);
             if (!dev.Connected && !await WaitUntilSeenAsync(dev.Path, PairSearchTime, ct).ConfigureAwait(false))
             {
@@ -259,6 +262,13 @@ public sealed class LinuxContinuityService : IContinuityService
 
     /// <summary>How long pairing looks for the phone. An inquiry sweep takes about 10 s.</summary>
     private static readonly TimeSpan PairSearchTime = TimeSpan.FromSeconds(15);
+
+    private async Task EnsureBondableAsync(string adapter)
+    {
+        await Quiet(_bluez!.SetAdapterPropertyAsync(adapter, "PairableTimeout", 0u)).ConfigureAwait(false);
+        try { await _bluez!.SetAdapterPropertyAsync(adapter, "Pairable", true).ConfigureAwait(false); }
+        catch (Exception e) { Log?.Invoke($"Pairable could not be turned on: {e.Message}"); }
+    }
 
     private void AfterFailedPairing()
     {
@@ -332,6 +342,7 @@ public sealed class LinuxContinuityService : IContinuityService
         bool defaultAgent = false;
         try
         {
+            await EnsureBondableAsync(adapter.Path).ConfigureAwait(false);
             // iPhone-initiated pairing goes to the *default* agent; take it for the window (BlueZ restores the previous one after).
             try { await _bluez.RequestDefaultAgentAsync(_agent.Path).ConfigureAwait(false); defaultAgent = true; } catch (Exception) { }
             await _bluez.RegisterAdvertisementAsync(adapter.Path, adv.Path).ConfigureAwait(false);
@@ -385,6 +396,14 @@ public sealed class LinuxContinuityService : IContinuityService
             _noBluetooth = !BlueZObjectStore.Bool(changed, "Powered");
             if (_noBluetooth) Detach(); else StartReconnectLoop();
             PublishStatus();
+            return;
+        }
+        if (iface == BlueZNames.Device && Device is null && (BlueZObjectStore.Bool(changed, "Paired") || BlueZObjectStore.Bool(changed, "Bonded"))
+            && Status.State != PhoneLinkState.Pairing && Bz.Objects.GetDevice(path) is { LooksLikeIphone: true } fresh)
+        {
+            // Paired elsewhere (Settings → Bluetooth, or from the phone itself) while no phone is chosen: it is the one.
+            Log?.Invoke("a phone was paired outside NitroDrop; using it");
+            _ = UseDeviceAsync(fresh.ToPhoneDevice() with { IsPaired = true });
             return;
         }
         if (iface != BlueZNames.Device || Device is null || Bz.Objects.GetDevice(path) is not { } dev || dev.Address != Device.Address) return;

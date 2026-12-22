@@ -48,7 +48,7 @@ The mode depends on what `iw list` reports for the card:
 - While the link is on, Wi-Fi internet is off: the card is exclusive, the same as owly/OpenDrop on these cards.
 - **On demand.** When the default route goes over Wi-Fi, the link is not kept up.
   - It runs only while visibility is "everyone for 10 minutes" or during an `AppleAra` lease.
-  - Without Wi-Fi internet (wired, or no network), it stays on continuously.
+  - With internet over something else (cable, tethering), it stays on continuously. Without any network the card is left alone, so that it can join one.
   - The state is re-checked every 15 s.
 - **Intel 7265/8260/8265** (PCI 095a/095b/24f3/24f4/24fd) are refused because their firmware asserts in IBSS mode.
 - **No kernel patch is needed.** The stock kernel options are `CFG80211`, `MAC80211`, `IWLMVM`/`IWLMLD`, `MT7921E`/`MT7925E`, `TUN`, `PACKET` and `BT_LE`, all already in Mark1. This replaces the Windows build, which needed its own unsigned KMDF driver (Secure Boot off).

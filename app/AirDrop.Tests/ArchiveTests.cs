@@ -63,6 +63,24 @@ public class ArchiveTests
     }
 
     [Fact]
+    public async Task Extract_DropsAppleDoubleSideFiles()
+    {
+        var bytes = await BuildArchive(async w =>
+        {
+            await AddBytes(w, "./._IMG_1.PNG", new byte[1738]);
+            await AddBytes(w, "./IMG_1.PNG", "png"u8.ToArray());
+        });
+        var dir = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            var got = await new SafeExtractor(dir).ExtractAsync(new MemoryStream(bytes));
+            Assert.Equal(["IMG_1.PNG"], got.Select(Path.GetFileName));
+            Assert.Single(Directory.GetFileSystemEntries(dir));
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
     public async Task Cpio_SkipsUnreadData()
     {
         var bytes = await BuildArchive(async w =>

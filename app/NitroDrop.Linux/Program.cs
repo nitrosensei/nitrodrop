@@ -29,6 +29,9 @@ if (args.Any(a => a is "--help" or "-h" or "--yardim"))
     return 0;
 }
 
+// iw lives in /usr/sbin, which a normal user's PATH does not have on Debian: "doktor" then said there was no Wi-Fi card.
+Environment.SetEnvironmentVariable("PATH", (Environment.GetEnvironmentVariable("PATH") ?? "/usr/bin:/bin") + ":/usr/sbin:/sbin");
+
 var role = args.Length > 0 && !args[0].StartsWith("--", StringComparison.Ordinal) ? args[0] : "oturum";
 string? Opt(string name)
 {

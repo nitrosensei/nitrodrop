@@ -40,6 +40,9 @@ public sealed class SafeExtractor
     {
         var parts = SplitSafe(entry.Name);
         if (parts.Count == 0) return; // "." / "./" root entry
+        // AppleDouble side files ("._photo.jpg": Finder tags, extended attributes) mean nothing outside macOS and only leave
+        // an unreadable twin next to every received file.
+        if (entry.Type == CpioEntryType.File && parts[^1].StartsWith("._", StringComparison.Ordinal)) return;
 
         switch (entry.Type)
         {

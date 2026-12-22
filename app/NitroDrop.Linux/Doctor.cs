@@ -78,7 +78,14 @@ public static class Doctor
         if (!bt) Line(false, "Bluetooth bulunamadı. iPhone bu bilgisayarı daha geç fark eder; telefon bildirimleri ve aramalar çalışmaz.");
         else if (btOff) Line(false, "Bluetooth kapalı. Açarsanız iPhone bu bilgisayarı hemen görür, telefon bildirimleri de gelir.");
         else if (btd != "active") Line(false, "Bluetooth hizmeti çalışmıyor.");
-        else Line(true, "Bluetooth hazır.");
+        else
+        {
+            Line(true, "Bluetooth hazır.");
+            // The same wake-up advert the Wi-Fi helper sends: without it an iPhone finds this computer late or not at all.
+            var err = AdvertTest(l => tech.AppendLine("yayin: " + l));
+            if (err != null) tech.AppendLine("yayin: " + err);
+            Line(err == null, err == null ? "iPhone'a \"buradayım\" yayını yapılabiliyor." : "iPhone'a \"buradayım\" yayını yapılamadı; iPhone bu bilgisayarı geç fark edebilir.");
+        }
 
         // 3. Services
         var user = Run("systemctl", "--user", "is-active", "angora-drop.service")?.Trim();
@@ -117,6 +124,20 @@ public static class Doctor
         tech.AppendLine($"surum: {typeof(Doctor).Assembly.GetName().Version?.ToString(3)}");
         foreach (var l in tech.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries)) o.WriteLine("  " + l);
         return apple ? 0 : 2;
+    }
+
+    private static string? AdvertTest(Action<string> log)
+    {
+        try
+        {
+            return Task.Run(async () =>
+            {
+                await using var a = new Radio.BlueZAdvertiser(log);
+                await a.StartAsync(CancellationToken.None).ConfigureAwait(false);
+                return (string?)null;
+            }).GetAwaiter().GetResult();
+        }
+        catch (Exception e) { return e.Message; }
     }
 
     private static void Line(bool ok, string text) => Console.Out.WriteLine($"{(ok ? "[ tamam ]" : "[ dikkat ]")} {text}");
