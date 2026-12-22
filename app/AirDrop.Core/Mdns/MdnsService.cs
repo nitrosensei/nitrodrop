@@ -36,6 +36,11 @@ public sealed class MdnsService : IAsyncDisposable
     private readonly int _port;
     private readonly bool _useV4, _useV6;
     private readonly List<(Socket socket, IPAddress group)> _sockets = [];
+    private readonly object _membersGate = new();
+    private readonly Dictionary<AddressFamily, List<object>> _members = [];   // multicast options joined, per socket
+    private volatile HashSet<int> _joinedIndexes = [];
+    private volatile string _networkState = "";
+    private readonly SemaphoreSlim _networkChanged = new(0);
     private readonly ConcurrentDictionary<string, ServiceRegistration> _registrations = new(StringComparer.OrdinalIgnoreCase);
     private readonly CancellationTokenSource _cts = new();
     private readonly List<Task> _loops = [];
@@ -53,16 +58,27 @@ public sealed class MdnsService : IAsyncDisposable
         _useV6 = ipv6;
     }
 
+    /// <summary>How often the interfaces are compared even without a change event (missed events, resume from sleep).</summary>
+    public TimeSpan NetworkPollInterval { get; init; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// Opens the sockets. No network is not an error: the groups are joined, and what we publish is announced, as soon as
+    /// an interface appears. Throws only when the port itself cannot be opened.
+    /// </summary>
     public void Start()
     {
-        var nics = _binding.MulticastInterfaces();
-        if (_useV4 && Socket.OSSupportsIPv4) TryOpen(AddressFamily.InterNetwork, nics);
-        if (_useV6 && Socket.OSSupportsIPv6) TryOpen(AddressFamily.InterNetworkV6, nics);
+        if (_useV4 && Socket.OSSupportsIPv4) TryOpen(AddressFamily.InterNetwork);
+        if (_useV6 && Socket.OSSupportsIPv6) TryOpen(AddressFamily.InterNetworkV6);
         if (_sockets.Count == 0) throw new InvalidOperationException($"Could not open any mDNS socket on port {_port}");
+        _networkState = NetworkState();
+        JoinAll();
+        if (_joinedIndexes.Count == 0) Log?.Invoke($"mDNS: no network yet ({_binding}); waiting for one");
         foreach (var (s, g) in _sockets) _loops.Add(Task.Run(() => ReceiveLoop(s, g)));
+        NetworkChange.NetworkAddressChanged += OnNetworkChanged;
+        _loops.Add(Task.Run(WatchNetworkAsync));
     }
 
-    private void TryOpen(AddressFamily af, IReadOnlyList<NetworkInterface> nics)
+    private void TryOpen(AddressFamily af)
     {
         var s = new Socket(af, SocketType.Dgram, ProtocolType.Udp);
         try
@@ -75,34 +91,110 @@ public sealed class MdnsService : IAsyncDisposable
             s.SetSocketOption(level, SocketOptionName.PacketInformation, true);
             s.SetSocketOption(level, SocketOptionName.MulticastTimeToLive, 255);
             s.SetSocketOption(level, SocketOptionName.MulticastLoopback, true);
-            int joined = 0;
-            foreach (var nic in nics)
-            {
-                try
-                {
-                    if (v6)
-                    {
-                        var idx = NetworkBinding.IndexOf(nic, AddressFamily.InterNetworkV6);
-                        if (idx is null) continue;
-                        s.SetSocketOption(level, SocketOptionName.AddMembership, new IPv6MulticastOption(GroupV6, idx.Value));
-                    }
-                    else
-                    {
-                        var addr = IPv4Of(nic);
-                        if (addr is null) continue;
-                        s.SetSocketOption(level, SocketOptionName.AddMembership, new MulticastOption(GroupV4, addr));
-                    }
-                    joined++;
-                }
-                catch (SocketException e) { Log?.Invoke($"mDNS join failed on {nic.Name} ({af}): {e.Message}"); }
-            }
-            if (joined == 0) { s.Dispose(); Log?.Invoke($"mDNS: no interface joined for {af}"); return; }
             _sockets.Add((s, v6 ? GroupV6 : GroupV4));
         }
         catch (SocketException e)
         {
             Log?.Invoke($"mDNS socket ({af}) failed: {e.Message}");
             s.Dispose();
+        }
+    }
+
+    // ---------------- networks coming and going ----------------
+
+    /// <summary>
+    /// Leaves and joins the groups on every current interface. Leaving first is what makes this right after a resume or a
+    /// reconnect: a membership from before may point at an address or index that no longer exists.
+    /// </summary>
+    private void JoinAll()
+    {
+        lock (_membersGate)
+        {
+            var nics = _binding.MulticastInterfaces();
+            var indexes = new HashSet<int>();
+            foreach (var (s, _) in _sockets)
+            {
+                var af = s.AddressFamily;
+                bool v6 = af == AddressFamily.InterNetworkV6;
+                var level = v6 ? SocketOptionLevel.IPv6 : SocketOptionLevel.IP;
+                if (_members.TryGetValue(af, out var old))
+                    foreach (var m in old)
+                    {
+                        try { s.SetSocketOption(level, SocketOptionName.DropMembership, m); }
+                        catch (SocketException) { /* the interface took it along */ }
+                    }
+                var joined = _members[af] = [];
+                foreach (var nic in nics)
+                {
+                    try
+                    {
+                        if (IndexOf(nic, af) is not { } idx) continue;
+                        object option;
+                        if (v6) option = new IPv6MulticastOption(GroupV6, idx);
+                        else if (IPv4Of(nic) is { } addr) option = new MulticastOption(GroupV4, addr);
+                        else continue;
+                        s.SetSocketOption(level, SocketOptionName.AddMembership, option);
+                        joined.Add(option);
+                        indexes.Add(idx);
+                    }
+                    catch (SocketException e) { Log?.Invoke($"mDNS join failed on {nic.Name} ({af}): {e.Message}"); }
+                    catch (NetworkInformationException) { /* went away while we looked */ }
+                }
+            }
+            _joinedIndexes = indexes;
+        }
+    }
+
+    /// <summary>Interfaces and their addresses, as one comparable line.</summary>
+    private string NetworkState()
+    {
+        try
+        {
+            return string.Join(" ", _binding.MulticastInterfaces()
+                .Select(n => $"{n.Name}#{IndexOf(n, AddressFamily.InterNetworkV6) ?? IndexOf(n, AddressFamily.InterNetwork)}=" + string.Join(",",
+                    n.GetIPProperties().UnicastAddresses.Select(u => u.Address).Where(a => a.AddressFamily == AddressFamily.InterNetwork || a.IsIPv6LinkLocal)
+                     .Select(a => a.ToString()).Order(StringComparer.Ordinal)))
+                .Order(StringComparer.Ordinal));
+        }
+        catch (NetworkInformationException) { return "?"; }
+    }
+
+    private void OnNetworkChanged(object? sender, EventArgs e)
+    {
+        try { if (_networkChanged.CurrentCount == 0) _networkChanged.Release(); }
+        catch (ObjectDisposedException) { }
+    }
+
+    private async Task WatchNetworkAsync()
+    {
+        var lastWall = DateTime.UtcNow;
+        var lastTick = System.Diagnostics.Stopwatch.GetTimestamp();
+        while (!_cts.IsCancellationRequested)
+        {
+            try
+            {
+                // Addresses arrive in bursts (link up, IPv6, DHCP): let them settle, then look once.
+                if (await _networkChanged.WaitAsync(NetworkPollInterval, _cts.Token)) await Task.Delay(300, _cts.Token);
+                // CLOCK_MONOTONIC stands still during sleep, the wall clock does not: a gap means we just resumed.
+                var wall = DateTime.UtcNow;
+                bool resumed = wall - lastWall - System.Diagnostics.Stopwatch.GetElapsedTime(lastTick) > TimeSpan.FromSeconds(5);
+                lastWall = wall;
+                lastTick = System.Diagnostics.Stopwatch.GetTimestamp();
+                var state = NetworkState();
+                if (state == _networkState && !resumed) continue;
+                _networkState = state;
+                JoinAll();
+                Log?.Invoke($"mDNS: network changed{(resumed ? " (resumed from sleep)" : "")}, joined {_joinedIndexes.Count} interface(s) ({_binding})");
+                if (_joinedIndexes.Count == 0) continue;
+                for (int i = 0; i < 2; i++)
+                {
+                    foreach (var reg in _registrations.Values) await AnnounceAsync(reg, goodbye: false);
+                    if (i == 0) await Task.Delay(1000, _cts.Token);
+                }
+            }
+            catch (OperationCanceledException) { return; }
+            catch (ObjectDisposedException) { return; }
+            catch (Exception e) { Log?.Invoke($"mDNS: network refresh failed: {e.Message}"); }
         }
     }
 
@@ -324,26 +416,32 @@ public sealed class MdnsService : IAsyncDisposable
 
     // ---------------- I/O ----------------
 
-    private async Task SendMulticastAsync(Socket socket, IPAddress group, NetworkInterface nic, byte[] bytes)
+    private Task SendMulticastAsync(Socket socket, IPAddress group, NetworkInterface nic, byte[] bytes)
     {
         try
         {
+            // The outgoing interface is a property of the socket: choose and send as one step (answers, queries and
+            // announcements come from different threads).
+            lock (socket)
+            {
             if (socket.AddressFamily == AddressFamily.InterNetworkV6)
             {
                 var idx = NetworkBinding.IndexOf(nic, AddressFamily.InterNetworkV6);
-                if (idx is null) return;
+                if (idx is null) return Task.CompletedTask;
                 socket.SetSocketOption(SocketOptionLevel.IPv6, SocketOptionName.MulticastInterface, idx.Value);
             }
             else
             {
                 var addr = IPv4Of(nic);
-                if (addr is null) return;
+                if (addr is null) return Task.CompletedTask;
                 socket.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.MulticastInterface,
                     BitConverter.ToInt32(addr.GetAddressBytes(), 0));
             }
-            await socket.SendToAsync(bytes, new IPEndPoint(group, _port));
+            socket.SendTo(bytes, new IPEndPoint(group, _port));
+            }
         }
         catch (SocketException e) { Log?.Invoke($"mDNS send on {nic.Name} failed: {e.Message}"); }
+        return Task.CompletedTask;
     }
 
     private async Task ReceiveLoop(Socket socket, IPAddress group)
@@ -366,6 +464,9 @@ public sealed class MdnsService : IAsyncDisposable
             var from = (IPEndPoint)res.RemoteEndPoint;
             int ifIndex = res.PacketInformation.Interface;
             if (!_binding.IsAny && ifIndex != (_binding.IPv6Index ?? -1) && ifIndex != (_binding.IPv4Index ?? -1)) continue;
+            // "Any except awdl0": the port is shared, so awdl0's packets reach this socket too. The node that owns that
+            // interface answers them; a second answer with the other node's port confuses the phone.
+            if (_binding.ExcludedInterfaces.Count > 0 && !_joinedIndexes.Contains(ifIndex)) continue;
             try
             {
                 if (msg.IsResponse)
@@ -381,6 +482,7 @@ public sealed class MdnsService : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        NetworkChange.NetworkAddressChanged -= OnNetworkChanged;
         foreach (var reg in _registrations.Values.ToList())
         {
             try { await UnregisterAsync(reg); } catch { /* shutting down */ }

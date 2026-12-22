@@ -81,6 +81,8 @@ public sealed class AirDropNode : IAsyncDisposable
     public event Action<string>? PeerLost;
     public event Action<TransferStatus>? ReceiveProgress;
     public event Action<NodeReceived>? Received;
+    /// <summary>An accepted incoming transfer failed (English reason, for logs). The sender may still try again.</summary>
+    public event Action<string>? ReceiveFailed;
 
     /// <summary>Decides incoming Asks while receiving is on. Null = decline.</summary>
     public Func<NodeIncoming, CancellationToken, Task<bool>>? AskHandler { get; set; }
@@ -121,6 +123,12 @@ public sealed class AirDropNode : IAsyncDisposable
         }
         _server.FilesReceived += OnFilesReceived;
         _server.ReceiveProgress += OnReceiveProgress;
+        _server.UploadFailed += (_, reason) =>
+        {
+            _receiveMeter.Reset();
+            Interlocked.Exchange(ref _lastReceiveBytes, 0);
+            ReceiveFailed?.Invoke(reason);
+        };
 
         _browser = new AirDropBrowser(_server.Mdns!);
         _browser.Exclude(_identity.ServiceId);

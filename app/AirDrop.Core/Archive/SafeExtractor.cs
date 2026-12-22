@@ -47,8 +47,8 @@ public sealed class SafeExtractor
             {
                 var dir = MapPath(parts);
                 EnsureNoReparsePoints(dir);
+                Track(parts);
                 Directory.CreateDirectory(dir);
-                Track(parts, dir);
                 break;
             }
             case CpioEntryType.File:
@@ -59,6 +59,7 @@ public sealed class SafeExtractor
                 Directory.CreateDirectory(parent);
                 if (MaxTotalBytes is { } max && TotalBytes + entry.Size > max)
                     throw new UnsafeArchiveException("Upload exceeds size limit");
+                Track(parts);
                 await using (var fs = new FileStream(file, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, true))
                 {
                     var buf = new byte[81920];
@@ -71,7 +72,6 @@ public sealed class SafeExtractor
                     }
                 }
                 try { File.SetLastWriteTimeUtc(file, entry.ModifiedTime.UtcDateTime); } catch (IOException) { }
-                Track(parts, file);
                 break;
             }
             case CpioEntryType.Symlink:
@@ -81,9 +81,14 @@ public sealed class SafeExtractor
         }
     }
 
-    private void Track(List<string> parts, string fullPath)
+    /// <summary>
+    /// Records the top-level item an entry belongs to, before anything is written: a cut transfer is cleaned up from this
+    /// list. A sender may also name "folder/photo.jpg" without an entry for the folder itself.
+    /// </summary>
+    private void Track(List<string> parts)
     {
-        if (parts.Count == 1) _extracted.Add(fullPath);
+        var top = Path.Combine(_root, _topLevelMap[parts[0]]);
+        if (!_extracted.Contains(top)) _extracted.Add(top);
     }
 
     /// <summary>

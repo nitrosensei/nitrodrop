@@ -80,7 +80,13 @@ public sealed class NetworkBinding
     /// <summary>Interfaces mDNS should use: the bound one, or all up multicast-capable adapters.</summary>
     public IReadOnlyList<NetworkInterface> MulticastInterfaces()
     {
-        if (Interface != null) return [Interface];
+        if (Interface != null)
+        {
+            // On Linux the object is a snapshot: a TUN that was removed (awdl0) would be sent to forever. Ask again.
+            if (!OperatingSystem.IsLinux()) return [Interface];
+            var now = NetworkInterface.GetAllNetworkInterfaces().FirstOrDefault(n => n.Name == Interface.Name);
+            return now != null && (IPv6Index ?? IPv4Index) is { } mine && (IndexOf(now, AddressFamily.InterNetworkV6) ?? IndexOf(now, AddressFamily.InterNetwork)) == mine ? [now] : [];
+        }
         return NetworkInterface.GetAllNetworkInterfaces()
             .Where(n => n.OperationalStatus == OperationalStatus.Up && n.SupportsMulticast)
             .Where(n => !_excluded.Any(x => x.Equals(n.Name, StringComparison.OrdinalIgnoreCase)))

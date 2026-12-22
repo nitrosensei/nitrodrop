@@ -1,5 +1,4 @@
 using System.Collections.Concurrent;
-using System.IO.Compression;
 using System.Net;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
@@ -38,6 +37,8 @@ public sealed class AirDropServerOptions
     /// <summary>How long an accepted Ask authorizes an /Upload from the same IP.</summary>
     public TimeSpan UploadWindow { get; init; } = TimeSpan.FromMinutes(5);
     public long? MaxUploadBytes { get; init; }
+    /// <summary>An /Upload whose sender sends nothing for this long is given up (and logged).</summary>
+    public TimeSpan UploadStallTimeout { get; init; } = TimeSpan.FromSeconds(60);
     public X509Certificate2? Certificate { get; init; }
     /// <summary>Publish via mDNS. Disable for direct host:port tests.</summary>
     public bool EnableMdns { get; init; } = true;
@@ -56,6 +57,8 @@ public sealed class AirDropServer : IAsyncDisposable
     private ServiceRegistration? _registration;
 
     public event Action<ReceivedFiles>? FilesReceived;
+    /// <summary>An accepted transfer's upload failed (English reason, for logs).</summary>
+    public event Action<AskRequest, string>? UploadFailed;
     public event Action<TransferProgress>? ReceiveProgress;
     public Action<string>? Log { get; set; }
     public int Port => _http?.Port ?? 0;
@@ -185,9 +188,9 @@ public sealed class AirDropServer : IAsyncDisposable
         }
         if (!accepted)
         {
-            // UNVERIFIED: the exact status Apple returns on decline. OpenDrop never declines; PrivateDrop
-            // (seemoo-lab, ServerRoutes.handleAsk) answers a declined Ask with 406 Not Acceptable, so do we.
-            return HttpResponse.Empty(406);
+            // iOS shows "Declined" at once only for 401 (owly, docs/SPEC.md); NitroDrop and OpenDrop peers get 406 as before
+            // (seemoo-lab PrivateDrop, ServerRoutes.handleAsk). Our own client treats every non-200 as "declined".
+            return HttpResponse.Empty(ask.IsAirDropWin ? 406 : 401);
         }
         if (ask.IsLinkOnly)
         {
@@ -207,45 +210,67 @@ public sealed class AirDropServer : IAsyncDisposable
 
     private async Task<HttpResponse> HandleUpload(HttpRequest req, CancellationToken ct)
     {
-        if (!_approved.TryRemove(req.RemoteEndPoint.Address, out var approval) || approval.expires < DateTime.UtcNow)
-        {
-            Log?.Invoke($"Upload from {req.RemoteEndPoint} without an accepted Ask");
-            return HttpResponse.Empty(403, close: true);
-        }
         var ctype = req.Header("Content-Type") ?? "";
-        if (!ctype.StartsWith(AirDropConstants.CpioContentType, StringComparison.OrdinalIgnoreCase))
+        // Logged before any check: a refused upload is only "AirDrop failed" on the phone, so the reason must be here.
+        Log?.Invoke($"Upload start: Content-Type={(ctype.Length == 0 ? "-" : ctype)} Content-Length={req.Header("Content-Length") ?? "-"} " +
+                    $"Transfer-Encoding={req.Header("Transfer-Encoding") ?? "-"} Expect={req.Header("Expect") ?? "-"}");
+        var from = req.RemoteEndPoint.Address;
+        if (!_approved.TryRemove(from, out var approval) || approval.expires < DateTime.UtcNow)
         {
-            // Mirrors OpenDrop (406 + Content-Type: application/x-cpio).
-            var r = HttpResponse.Empty(406, close: true);
-            r.Headers["Content-Type"] = AirDropConstants.CpioContentType;
-            return r;
+            Log?.Invoke($"Upload from {req.RemoteEndPoint} refused (403): no accepted Ask");
+            return HttpResponse.Empty(403, close: true);
         }
 
         var receiveDir = ReceiveDirectory;
         Directory.CreateDirectory(receiveDir);
         var extractor = new SafeExtractor(receiveDir) { MaxTotalBytes = _o.MaxUploadBytes };
-        long expected = approval.ask.Files.Count; // only for logging
+        var wire = new StallGuardStream(req.Body, _o.UploadStallTimeout);
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        HttpResponse Fail(int status, string reason)
+        {
+            Log?.Invoke($"Upload failed ({status}) after {wire.BytesRead} bytes on the wire, {clock.Elapsed.TotalSeconds:0.0} s: {reason}");
+            Cleanup(extractor.ExtractedPaths);
+            // The user already said yes to this sender: let it try again without asking twice.
+            _approved.TryAdd(from, approval);
+            UploadFailed?.Invoke(approval.ask, reason);
+            return HttpResponse.Empty(status, close: true);
+        }
         try
         {
-            var body = await PeekStream.CreateAsync(req.Body, 2, ct);
-            bool gzip = body.Prefix.Length >= 2 && body.Prefix[0] == 0x1F && body.Prefix[1] == 0x8B;
-            // UNVERIFIED: whether iOS ever sends an uncompressed archive; we accept both.
-            Stream archive = gzip ? new GZipStream(body, CompressionMode.Decompress) : body;
-            long total = 0;
+            var body = await PeekStream.CreateAsync(wire, UploadBody.PrefixLength, ct);
+            var format = UploadBody.Detect(ctype, body.Prefix);
+            if (format == UploadFormat.Unknown)
+            {
+                // Mirrors OpenDrop (406 + Content-Type: application/x-cpio).
+                var r = Fail(406, $"unknown archive format, Content-Type '{ctype}', first bytes {Convert.ToHexString(body.Prefix)}");
+                r.Headers["Content-Type"] = AirDropConstants.CpioContentType;
+                return r;
+            }
+            Log?.Invoke($"Upload body: {format}, first bytes after {clock.ElapsedMilliseconds} ms");
+            await using var archive = UploadBody.Open(format, body);
+            long total = 0, logged = 0;
             await extractor.ExtractAsync(archive, n =>
             {
                 total += n;
+                if (total - logged >= 4 * 1024 * 1024)
+                {
+                    logged = total;
+                    Log?.Invoke($"Upload progress: {total} bytes, {wire.BytesRead} on the wire, {clock.Elapsed.TotalSeconds:0.0} s");
+                }
                 ReceiveProgress?.Invoke(new TransferProgress(total, -1, null));
             }, ct);
         }
-        catch (Exception e) when (e is UnsafeArchiveException or InvalidDataException or IOException or DecoderFallbackException)
+        catch (OperationCanceledException)
         {
-            Log?.Invoke($"Upload rejected: {e.Message}");
-            Cleanup(extractor.ExtractedPaths);
-            return HttpResponse.Empty(e is UnsafeArchiveException ? 400 : 500, close: true);
+            Fail(500, "stopped (NitroDrop or the link is shutting down)");
+            throw;
         }
+        catch (UnsafeArchiveException e) { return Fail(400, e.Message); }
+        catch (Exception e) { return Fail(500, $"{e.GetType().Name}: {e.Message}"); }
 
-        Log?.Invoke($"Received {extractor.ExtractedPaths.Count}/{expected} item(s), {extractor.TotalBytes} bytes into {receiveDir}");
+        double seconds = Math.Max(clock.Elapsed.TotalSeconds, 0.001);
+        Log?.Invoke($"Received {extractor.ExtractedPaths.Count}/{approval.ask.Files.Count} item(s), {extractor.TotalBytes} bytes into {receiveDir} " +
+                    $"({wire.BytesRead} on the wire in {seconds:0.0} s, {wire.BytesRead / 1024.0 / seconds:0} KB/s)");
         FilesReceived?.Invoke(new ReceivedFiles(approval.ask, extractor.ExtractedPaths.ToList(), extractor.TotalBytes));
         return HttpResponse.Empty(200, close: true);
     }

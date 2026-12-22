@@ -14,6 +14,7 @@ using AirDrop.Core.Security;
 using AirDrop.Core.Transfer;
 using NitroDrop.Linux.Bus;
 using NitroDrop.Linux.Radio;
+using Nitro.Awdl.Linux;
 using Nitro.Sync;
 using Nitro.Sync.Security;
 
@@ -45,6 +46,8 @@ public sealed class DropTransfer
     public required string Id { get; init; }
     public required bool Outgoing { get; init; }
     public required string DeviceName { get; init; }
+    /// <summary>Runs over the direct Apple Wi-Fi link (awdl0), not the local network.</summary>
+    public bool Apple { get; init; }
     public string DeviceId { get; init; } = "";
     public IReadOnlyList<string> Items { get; init; } = [];
     public long Done;
@@ -55,6 +58,8 @@ public sealed class DropTransfer
     public IReadOnlyList<string> Paths = [];
     public CancellationTokenSource? Cts;
     public DateTime Started = DateTime.UtcNow;
+    /// <summary>Last sign of life; a transfer silent for longer no longer keeps the Apple link up.</summary>
+    public DateTime Touched = DateTime.UtcNow;
 }
 
 public sealed record IncomingRequest(string Id, string Sender, string Kind, string Model, IReadOnlyList<string> Files,
@@ -78,7 +83,9 @@ public sealed class DropService : IAsyncDisposable
     private X509Certificate2 _cert = null!;
     private HostDevice _host = null!;
     private AirDropIdentity _identity = null!;
-    private AirDropNode? _lan, _awdl;
+    private AirDropNode? _lan;
+    private readonly LinkSlot<AirDropNode> _apple;
+    private AirDropNode? _awdl => _apple.Current;
     private NitroSyncService? _sync;
     private Notifications? _notes;
     private WaylandClipboard? _clipboard;
@@ -105,6 +112,7 @@ public sealed class DropService : IAsyncDisposable
     {
         _o = o;
         _settings = new AngoraSettings(o.SettingsPath, o.Log);
+        _apple = new LinkSlot<AirDropNode>(AppleLinkKey, StartAppleNodeAsync, StopAppleNodeAsync);
     }
 
     public DropSettings Settings => _settings.Current;
@@ -153,7 +161,7 @@ public sealed class DropService : IAsyncDisposable
             _phone.Start(_cts.Token);
         }
 
-        _lan = NewNode(NetworkBinding.AnyExcept(AwdlInterface), _o.AirDropPort);
+        _lan = NewNode(NetworkBinding.AnyExcept(AwdlInterface), _o.AirDropPort, "lan");
         await _lan.StartAsync(_cts.Token);
         Log($"LAN node: '{_identity.ComputerName}' id {_identity.ServiceId} port {_lan.Port}");
 
@@ -202,8 +210,17 @@ public sealed class DropService : IAsyncDisposable
     {
         // Sample "is Wi-Fi the internet?" only while the link is off (while it runs, the card is ours and Wi-Fi is down).
         if (!_appleApplied) _wifiCarriesInternet = WifiIsInternet();
-        return s.Enabled && s.AppleRadio && (_wifiCarriesInternet != true || AppleWindowEnd != null);
+        // The end of the window never cuts a transfer: taking the card back mid-upload is "AirDrop failed" on the phone.
+        return s.Enabled && s.AppleRadio && (_wifiCarriesInternet != true || AppleWindowEnd != null || (_appleApplied && AppleTransferActive));
     }
+
+    /// <summary>A question on screen or a transfer that showed life in the last <see cref="TransferQuiet"/> over the Apple link.</summary>
+    private bool AppleTransferActive => _transfers.Values.Any(t => t.Apple && IsBusy(t, DateTime.UtcNow));
+
+    private static readonly TimeSpan TransferQuiet = TimeSpan.FromSeconds(75);
+
+    internal static bool IsBusy(DropTransfer t, DateTime now) =>
+        t.State == TransferState.Asking || (t.State == TransferState.Running && now - t.Touched < TransferQuiet);
 
     /// <summary>The share menu asks for Apple devices: keep the on-demand link up for <paramref name="d"/>.</summary>
     public void RequestAppleWindow(TimeSpan d)
@@ -236,7 +253,7 @@ public sealed class DropService : IAsyncDisposable
         Host = _host,
     };
 
-    private AirDropNode NewNode(NetworkBinding binding, int port)
+    private AirDropNode NewNode(NetworkBinding binding, int port, string link)
     {
         var node = new AirDropNode(new AirDropNodeOptions
         {
@@ -251,7 +268,7 @@ public sealed class DropService : IAsyncDisposable
         });
         node.PeerFound += p =>
         {
-            _peers[p.Id] = (p, node, ReferenceEquals(node, _awdl) ? "apple" : "lan");
+            _peers[p.Id] = (p, node, link);
             DevicesChanged?.Invoke();
         };
         node.PeerLost += id =>
@@ -259,9 +276,10 @@ public sealed class DropService : IAsyncDisposable
             if (_peers.TryGetValue(id, out var e) && ReferenceEquals(e.Node, node)) _peers.TryRemove(id, out _);
             DevicesChanged?.Invoke();
         };
-        node.AskHandler = (inc, ct) => OnAskAsync(node, inc, ct);
+        node.AskHandler = (inc, ct) => OnAskAsync(node, link == "apple", inc, ct);
         node.ReceiveProgress += s => OnReceiveProgress(node, s);
         node.Received += r => _ = OnReceivedAsync(node, r);
+        node.ReceiveFailed += reason => OnReceiveFailed(node, reason);
         return node;
     }
 
@@ -308,7 +326,7 @@ public sealed class DropService : IAsyncDisposable
             {
                 _appleApplied = apple;
                 if (apple) _radio!.Start(DeviceName);
-                else { await _radio!.StopAsync(); await StopAwdlNodeAsync(); }
+                else { await _radio!.StopAsync(); await _apple.SyncAsync(); }
             }
         }
         finally { _applyGate.Release(); }
@@ -335,37 +353,52 @@ public sealed class DropService : IAsyncDisposable
 
     // ---------------- Apple link (privileged radio helper) ----------------
 
-    private async Task OnRadioChangedAsync()
+    /// <summary>The link the Apple node belongs on now: interface + index (a re-created awdl0 is a new link). Null = none.</summary>
+    private string? AppleLinkKey()
     {
-        var r = _radio!;
+        if (_cts.IsCancellationRequested || !_appleApplied || _radio?.ReadyInterface is not { } iface) return null;
+        uint index = OperatingSystem.IsLinux() ? LinuxNative.if_nametoindex(iface) : 0;
+        return index == 0 ? null : $"{iface}#{index}";   // 0: gone again
+    }
+
+    private async Task<AirDropNode> StartAppleNodeAsync(string key)
+    {
+        var iface = key[..key.LastIndexOf('#')];
+        var node = NewNode(NetworkBinding.Resolve(iface), 0, "apple");
         try
         {
-            if (r.ReadyInterface is { } iface && _awdl == null && _appleApplied)
-            {
-                var node = NewNode(NetworkBinding.Resolve(iface), 0);
-                await node.StartAsync(_cts.Token);
-                await ApplyVisibility(node, _applied);
-                _awdl = node;
-                Log($"Apple link node on {iface}, port {node.Port}");
-            }
-            else if (r.ReadyInterface == null && _awdl != null) await StopAwdlNodeAsync();
+            await node.StartAsync(_cts.Token);
+            Visibility v;
+            do { v = _applied; await ApplyVisibility(node, v); } while (v != _applied);   // changed while we were announcing
         }
+        catch
+        {
+            await node.DisposeAsync();
+            throw;
+        }
+        Log($"Apple link node on {iface}, port {node.Port}");
+        return node;
+    }
+
+    private async ValueTask StopAppleNodeAsync(AirDropNode n)
+    {
+        foreach (var (id, e) in _peers) if (ReferenceEquals(e.Node, n)) _peers.TryRemove(id, out _);
+        _incoming.TryRemove(n, out _);
+        await n.DisposeAsync();
+        Log("Apple link node stopped");
+        DevicesChanged?.Invoke();
+    }
+
+    private async Task OnRadioChangedAsync()
+    {
+        try { await _apple.SyncAsync(); }
+        catch (OperationCanceledException) { }
         catch (Exception e) when (e is SocketException or InvalidOperationException or ArgumentException or IOException)
         {
             Log($"Apple link node failed: {e.Message}");
-            r.ReportBindFailure(e.Message);
+            _radio!.ReportBindFailure(e.Message);
         }
         StatusChanged?.Invoke();
-    }
-
-    private async Task StopAwdlNodeAsync()
-    {
-        var n = _awdl;
-        _awdl = null;
-        if (n == null) return;
-        foreach (var (id, e) in _peers) if (ReferenceEquals(e.Node, n)) _peers.TryRemove(id, out _);
-        await n.DisposeAsync();
-        DevicesChanged?.Invoke();
     }
 
     // ---------------- devices ----------------
@@ -443,7 +476,7 @@ public sealed class DropService : IAsyncDisposable
 
     // ---------------- incoming ----------------
 
-    private async Task<bool> OnAskAsync(AirDropNode node, NodeIncoming inc, CancellationToken ct)
+    private async Task<bool> OnAskAsync(AirDropNode node, bool apple, NodeIncoming inc, CancellationToken ct)
     {
         var ask = inc.Ask;
         var vis = _applied;
@@ -458,7 +491,7 @@ public sealed class DropService : IAsyncDisposable
         var (kind, _, model) = Kind(ask.Host, ask.SenderModelName, ask.IsAirDropWin);
         var files = ask.Files.Select(f => f.FileName).ToList();
         var links = ask.Items.ToList();
-        var t = new DropTransfer { Id = id, Outgoing = false, DeviceName = sender, Items = files.Count > 0 ? files : links, State = TransferState.Asking };
+        var t = new DropTransfer { Id = id, Outgoing = false, DeviceName = sender, Items = files.Count > 0 ? files : links, State = TransferState.Asking, Apple = apple };
         _transfers[id] = t;
         var answer = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         uint note = 0;
@@ -491,6 +524,7 @@ public sealed class DropService : IAsyncDisposable
             return false;
         }
         t.State = TransferState.Running;
+        t.Touched = DateTime.UtcNow;
         if (!ask.IsLinkOnly) _incoming[node] = t;
         TransferChanged?.Invoke(t);
         return true;
@@ -509,7 +543,19 @@ public sealed class DropService : IAsyncDisposable
         t.Done = s.BytesDone;
         t.Total = s.BytesTotal;
         t.Speed = s.BytesPerSecond;
+        t.Touched = DateTime.UtcNow;
+        if (t.State == TransferState.Failed) { t.State = TransferState.Running; t.Message = ""; }   // the sender tried again
         TransferChanged?.Invoke(t);
+    }
+
+    private void OnReceiveFailed(AirDropNode node, string reason)
+    {
+        if (!_incoming.TryGetValue(node, out var t)) return;
+        Log($"receive from {t.DeviceName} failed: {reason}");
+        t.State = TransferState.Failed;
+        t.Message = "Aktarım yarıda kaldı. Gönderen aygıttan yeniden deneyin.";
+        TransferChanged?.Invoke(t);
+        if (_notes != null) _ = _notes.ShowAsync($"{t.DeviceName} aygıtından dosya alınamadı", t.Message);
     }
 
     private async Task OnReceivedAsync(AirDropNode node, NodeReceived r)
@@ -568,6 +614,7 @@ public sealed class DropService : IAsyncDisposable
                 var progress = new InlineProgress(s =>
                 {
                     t.State = TransferState.Running;
+                    t.Touched = DateTime.UtcNow;
                     t.Done = s.BytesDone; t.Total = s.BytesTotal; t.Speed = s.BytesPerSecond;
                     TransferChanged?.Invoke(t);
                 });
@@ -621,7 +668,8 @@ public sealed class DropService : IAsyncDisposable
         var t = new DropTransfer
         {
             Id = Guid.NewGuid().ToString("N")[..12], Outgoing = true, DeviceName = peer.Name, DeviceId = peer.Id, Items = items,
-            State = TransferState.Asking, Message = "Karşı tarafın onayı bekleniyor", Cts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token),
+            State = TransferState.Asking, Message = "Karşı tarafın onayı bekleniyor",
+            Apple = _peers.TryGetValue(peer.Id, out var via) && via.Link == "apple", Cts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token),
         };
         _transfers[t.Id] = t;
         TransferChanged?.Invoke(t);
@@ -746,7 +794,7 @@ public sealed class DropService : IAsyncDisposable
         _appleTick?.Dispose();
         if (_phone != null) await _phone.DisposeAsync();
         if (_radio != null) await _radio.DisposeAsync();
-        await StopAwdlNodeAsync();
+        await _apple.SyncAsync();
         if (_sync != null) await _sync.DisposeAsync();
         if (_lan != null) await _lan.DisposeAsync();
         if (_notes != null) await _notes.DisposeAsync();

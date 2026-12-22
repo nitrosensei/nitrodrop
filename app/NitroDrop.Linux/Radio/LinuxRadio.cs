@@ -125,6 +125,7 @@ public sealed class LinuxRadio(string socketPath, Action<string>? log) : IAsyncD
     public void ReportBindFailure(string detail)
     {
         _bindFailure = detail;
+        ReadyInterface = null;   // or the Changed below would try the same bind again, forever; the next status sets it anew
         Set(AppleLinkPhase.Failed, "iPhone ve Mac bağlantısı için ağ arayüzü kurulamadı.");
     }
 
