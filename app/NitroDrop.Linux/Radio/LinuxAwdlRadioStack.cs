@@ -39,6 +39,8 @@ public sealed class LinuxAwdlRadioStack : IRadioStack
     private TunPacketSink? _sink;
     private AwdlHost? _host;
     private BlueZAdvertiser? _ble;
+    private Timer? _statsTimer;
+    private ulong _statsSeen;
 
     /// <summary>What the card looked like before we took it (restored on stop).</summary>
     private sealed record CardState(string Dev, string Mac, string Type, bool WasUp, bool NmManaged, string? Ipv6Disabled);
@@ -122,6 +124,8 @@ public sealed class LinuxAwdlRadioStack : IRadioStack
                 log($"BLE advert unavailable: {e.Message} (Apple devices still find us while their share sheet is open)");
             }
             log($"ready: {TunName} {mac.LinkLocal()}");
+            _statsSeen = 0;
+            _statsTimer = new Timer(_ => LogStats(final: false), null, TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(10));
             report(Ready());
         }
         catch
@@ -264,6 +268,19 @@ public sealed class LinuxAwdlRadioStack : IRadioStack
         }
     }
 
+    /// <summary>
+    /// Link counters for the journal, only while data flows: they tell a radio that hears nothing (rx_data stands still)
+    /// from a phone that waits for our answers (tx refused / expired) when a transfer hangs.
+    /// </summary>
+    private void LogStats(bool final)
+    {
+        if (_host?.Stats is not { } s || _radio is not { } radio || _sink is not { } sink) return;
+        ulong data = s.Node.RxData + s.Node.TxUnicast;
+        if (!final && data == _statsSeen) return;
+        _statsSeen = data;
+        _log($"stats: {s.Node} | radio {radio.Stats} full {s.RadioFull} gave_up {s.GaveUp} late_max {s.TimerLateMaxUs} us | tun in {sink.Delivered} out {sink.ReadPackets}");
+    }
+
     private RadioStatus Ready()
     {
         var radio = _radio;
@@ -292,6 +309,7 @@ public sealed class LinuxAwdlRadioStack : IRadioStack
     /// <summary>BLE off, AWDL off, TUN closed (it disappears), monitor vif deleted, card restored and given back to NM.</summary>
     private async Task TearDownAsync()
     {
+        if (_statsTimer is { } timer) { _statsTimer = null; await timer.DisposeAsync(); LogStats(final: true); }
         if (_ble is { } ble) { _ble = null; await ble.DisposeAsync(); }
         if (_host is { } host) { _host = null; await host.DisposeAsync(); }
         if (_sink is { } sink) { _sink = null; sink.Dispose(); }

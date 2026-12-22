@@ -18,6 +18,7 @@ internal static partial class LinuxNative
     public const int SO_SNDBUF = 7;
     public const int SOL_PACKET = 263;
     public const int PACKET_STATISTICS = 6;
+    public const int PACKET_IGNORE_OUTGOING = 23;
     public const int MSG_DONTWAIT = 0x40;
 
     public const int O_RDWR = 2;

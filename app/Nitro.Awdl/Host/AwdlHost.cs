@@ -129,7 +129,8 @@ public sealed class AwdlHost : IAsyncDisposable
     {
         if (Failure != null) return;
         Failure = e;
-        _o.Log?.Invoke($"AWDL stopped: {e.Message}");
+        // A closed channel only says that reading ended; what ended it ("ndmon0 is down") is the inner exception.
+        _o.Log?.Invoke($"AWDL stopped: {e.Message}{(e.InnerException is { } why ? $" ({why.Message})" : "")}");
         _stopEvent.Set();
         Failed?.Invoke(e);
     }

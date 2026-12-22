@@ -80,6 +80,10 @@ public sealed class PacketSocketRadio : IAwdlRadio
         int buf = 4 << 20;
         setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf, sizeof(int));
         setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf, sizeof(int));
+        // Without this every frame we inject is handed back to us and competes with the phone's for the receive queue
+        // (Linux 4.20+; owly does the same). An older kernel refuses it and nothing else changes.
+        int one = 1;
+        setsockopt(fd, SOL_PACKET, PACKET_IGNORE_OUTGOING, &one, sizeof(int));
         return new PacketSocketRadio(o, fd, (int)index);
     }
 
