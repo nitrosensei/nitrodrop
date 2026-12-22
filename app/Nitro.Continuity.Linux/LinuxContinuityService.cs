@@ -69,7 +69,17 @@ public sealed class LinuxContinuityService : IContinuityService
     /// <summary>Current ANCS notifications (snapshot).</summary>
     public IReadOnlyList<PhoneNotification> Notifications => _ancs?.Center.Items.ToList() ?? [];
     /// <summary>Last transport error (English diagnostic) for logs.</summary>
-    public string? LastError { get; private set; }
+    public string? LastError
+    {
+        get;
+        private set
+        {
+            if (value != null && value != field) Log?.Invoke(value);
+            field = value;
+        }
+    }
+    /// <summary>English diagnostics (every new <see cref="LastError"/>, pairing steps with the BlueZ error name).</summary>
+    public Action<string>? Log { get; set; }
 
     public event Action<PhoneLinkStatus>? StatusChanged;
     public event Action<CallCapabilityInfo>? CallCapabilityChanged;
@@ -101,8 +111,7 @@ public sealed class LinuxContinuityService : IContinuityService
             _mns = new LinuxMnsServer(_bluez);
             _agent = new BlueZAgent(_bluez);
             _bluez.Connection.AddMethodHandler(_agent);
-            try { await _bluez.RegisterAgentAsync(_agent.Path, BlueZAgent.Capability).ConfigureAwait(false); }
-            catch (Exception e) { LastError = $"RegisterAgent: {e.Message}"; }
+            await RegisterAgentAsync().ConfigureAwait(false);
 
             _ancs.Center.Added += n => { NotificationAdded?.Invoke(n); _calls.OnAncsNotification(n); };
             _ancs.Center.Modified += n => { NotificationModified?.Invoke(n); _calls.OnAncsNotification(n); };
@@ -112,7 +121,7 @@ public sealed class LinuxContinuityService : IContinuityService
             _mns.EventReport += (masId, events) => _ = OnMapEventsAsync(events);
             _bluez.PropertiesChanged += OnBlueZPropertiesChanged;
             _bluez.InterfacesAdded += (path, ifaces) => { if (ifaces.Contains(BlueZNames.GattService) && IsOurs(path)) _ = AttachAsync(); };
-            _bluez.ServiceAvailabilityChanged += present => { if (present) _ = AttachAsync(); else { Detach(); PublishStatus(); } };
+            _bluez.ServiceAvailabilityChanged += present => { if (present) _ = OnBlueZBackAsync(); else { Log?.Invoke("bluetoothd is gone"); _noBluetooth = true; Detach(); PublishStatus(); } };
 
             try { _pw = await PipeWireTelephonyClient.ConnectAsync().ConfigureAwait(false); _calls.AttachPipeWire(_pw, null); }
             catch (Exception e) { _calls.AttachPipeWire(null, e.Message); }
@@ -131,6 +140,24 @@ public sealed class LinuxContinuityService : IContinuityService
             if (phones.Count == 1) await UseDeviceAsync(phones[0].ToPhoneDevice(), ct).ConfigureAwait(false);
             else PublishStatus();
         }
+    }
+
+    private async Task RegisterAgentAsync()
+    {
+        if (_bluez is null || _agent is null) return;
+        try { await _bluez.RegisterAgentAsync(_agent.Path, BlueZAgent.Capability).ConfigureAwait(false); }
+        catch (DBusErrorReplyException e) when (e.ErrorName == BlueZNames.ErrorAlreadyExists) { }
+        catch (Exception e) { LastError = $"RegisterAgent: {e.Message}"; }
+    }
+
+    /// <summary>bluetoothd restarted: it forgot our agent (without one every pairing is refused) and the link.</summary>
+    private async Task OnBlueZBackAsync()
+    {
+        Log?.Invoke("bluetoothd is back");
+        await RegisterAgentAsync().ConfigureAwait(false);
+        _noBluetooth = _bluez?.Objects.DefaultAdapter is not { Powered: true };
+        PublishStatus();
+        if (Device is not null) StartReconnectLoop();
     }
 
     private BlueZClient Bz => _bluez ?? throw new InvalidOperationException("StartAsync has not connected to BlueZ.");
@@ -172,28 +199,95 @@ public sealed class LinuxContinuityService : IContinuityService
         StatusChanged?.Invoke(Status);
         _agent.Prompt = prompt;
         _agent.TrustedDevices.Add(dev.Path);
+        Log?.Invoke($"pairing with {dev.Path}");
         try
         {
-            using var reg = ct.Register(() => _ = _bluez.CancelPairingAsync(dev.Path));
-            await _bluez.PairDeviceAsync(dev.Path).ConfigureAwait(false);
+            using var reg = ct.Register(() => _ = Quiet(_bluez.CancelPairingAsync(dev.Path)));
+            // Nothing of ours may be dialling the phone meanwhile: one pending Connect makes Pair fail at once.
+            _reconnect?.Cancel();
+            await CancelPendingConnectAsync(dev.Path).ConfigureAwait(false);
+            if (!dev.Connected && !await WaitUntilSeenAsync(dev.Path, PairSearchTime, ct).ConfigureAwait(false))
+            {
+                Log?.Invoke($"pairing failed: the phone did not answer the {PairSearchTime.TotalSeconds:0} s Bluetooth search (its Bluetooth settings page must be open)");
+                AfterFailedPairing();
+                return new(PairingOutcome.NotFound, "The phone is not discoverable now.");
+            }
+            for (int attempt = 1; ; attempt++)
+            {
+                try { await _bluez.PairDeviceAsync(dev.Path).ConfigureAwait(false); break; }
+                catch (DBusErrorReplyException e) when (e.ErrorName == BlueZNames.ErrorInProgress && attempt < 4)
+                {
+                    Log?.Invoke($"pairing attempt {attempt}: {e.ErrorName}; dropping the pending connection and trying again");
+                    await CancelPendingConnectAsync(dev.Path).ConfigureAwait(false);
+                    await Task.Delay(500, ct).ConfigureAwait(false);
+                }
+                catch (DBusErrorReplyException e) when (e.ErrorName == BlueZNames.ErrorAlreadyExists) { break; }   // bonded already
+            }
+            Log?.Invoke("pairing done");
             try { await _bluez.SetTrustedAsync(dev.Path, true).ConfigureAwait(false); } catch (Exception) { }
+            // The Paired property follows the reply; the status below reads it.
+            await _bluez.WaitForAsync(s => s.GetDevice(dev.Path) is { } d && (d.Paired || d.Bonded), TimeSpan.FromSeconds(3), ct).ConfigureAwait(false);
             await UseDeviceAsync(dev.ToPhoneDevice() with { IsPaired = true }, ct).ConfigureAwait(false);
             return new(PairingOutcome.Paired, "Paired.", Arg: dev.DisplayName);
         }
         catch (DBusErrorReplyException e)
         {
-            PublishStatus();
-            return e.ErrorName switch
-            {
-                BlueZNames.ErrorAlreadyExists => new(PairingOutcome.AlreadyPaired, "Already paired.", Arg: dev.DisplayName),
-                BlueZNames.ErrorAuthenticationCanceled or BlueZNames.ErrorCanceled => new(PairingOutcome.Canceled, "Pairing canceled."),
-                BlueZNames.ErrorAuthenticationRejected or BlueZNames.ErrorRejected or BlueZNames.ErrorAuthenticationFailed =>
-                    new(PairingOutcome.Rejected, "Pairing was rejected.", PairingDetail.LeRejected),
-                BlueZNames.ErrorAuthenticationTimeout or BlueZNames.ErrorConnectionAttemptFailed =>
-                    new(PairingOutcome.Failed, "The phone did not answer.", PairingDetail.NoResponse),
-                _ => new(PairingOutcome.Failed, e.ErrorMessage, PairingDetail.LookupFailed, e.ErrorName),
-            };
+            LastError = $"pairing failed: {e.ErrorName}: {e.ErrorMessage}";
+            AfterFailedPairing();
+            return PairingErrors.Describe(e.ErrorName, e.ErrorMessage);
         }
+        catch (OperationCanceledException)
+        {
+            Log?.Invoke("pairing canceled");
+            AfterFailedPairing();
+            return new(PairingOutcome.Canceled, "Pairing canceled.");
+        }
+        catch (Exception e)
+        {
+            LastError = $"pairing failed: {e.GetType().Name}: {e.Message}";
+            AfterFailedPairing();
+            return new(PairingOutcome.Failed, e.Message, PairingDetail.LookupFailed, e.GetType().Name);
+        }
+    }
+
+    /// <summary>How long pairing looks for the phone. An inquiry sweep takes about 10 s.</summary>
+    private static readonly TimeSpan PairSearchTime = TimeSpan.FromSeconds(15);
+
+    private void AfterFailedPairing()
+    {
+        PublishStatus();
+        if (Device is not null) StartReconnectLoop();   // the phone used before, if any
+    }
+
+    /// <summary>
+    /// Device1.Disconnect also ends a Connect that is still pending. bluetoothd keeps one alive even after its caller is
+    /// gone, and answers Connect and Pair with org.bluez.Error.InProgress meanwhile.
+    /// </summary>
+    private async Task CancelPendingConnectAsync(string path)
+    {
+        if (_bluez?.Objects.GetDevice(path) is { Connected: true }) return;
+        await Quiet(_bluez!.DisconnectDeviceAsync(path)).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Runs a BR/EDR search until the phone answers it. Pairing needs that: BlueZ picks the radio (classic or LE) a device
+    /// was last seen on, and for a phone it only remembers it would wait on LE, where an iPhone never answers.
+    /// </summary>
+    private async Task<bool> WaitUntilSeenAsync(string path, TimeSpan timeout, CancellationToken ct)
+    {
+        if (_bluez is null || BluetoothAdapterOf(path) is not { } adapter) return false;
+        try { await _bluez.SetDiscoveryTransportAsync(adapter, "bredr").ConfigureAwait(false); } catch (Exception) { }
+        try { await _bluez.StartDiscoveryAsync(adapter).ConfigureAwait(false); }
+        catch (DBusErrorReplyException e) when (e.ErrorName == BlueZNames.ErrorInProgress) { }   // our own search still runs
+        try { return await _bluez.WaitForAsync(s => s.GetDevice(path) is { Rssi: not null }, timeout, ct).ConfigureAwait(false); }
+        finally { await Quiet(_bluez.StopDiscoveryAsync(adapter)).ConfigureAwait(false); }
+    }
+
+    private string? BluetoothAdapterOf(string path) => _bluez?.Objects.GetDevice(path)?.AdapterPath ?? _bluez?.Objects.DefaultAdapter?.Path;
+
+    private static async Task Quiet(Task t)
+    {
+        try { await t.ConfigureAwait(false); } catch (Exception) { }
     }
 
     public async Task UseDeviceAsync(PhoneDevice device, CancellationToken ct = default)
@@ -265,6 +359,7 @@ public sealed class LinuxContinuityService : IContinuityService
     public async Task DisconnectAsync()
     {
         _reconnect?.Cancel();
+        if (DevicePath is { } path) await CancelPendingConnectAsync(path).ConfigureAwait(false);
         Detach();
         await _map.DisconnectAsync().ConfigureAwait(false);
         Device = null;
@@ -286,6 +381,11 @@ public sealed class LinuxContinuityService : IContinuityService
             return;
         }
         if (iface != BlueZNames.Device || Device is null || Bz.Objects.GetDevice(path) is not { } dev || dev.Address != Device.Address) return;
+        if (changed.ContainsKey("Paired") || changed.ContainsKey("Bonded"))
+        {
+            PublishStatus();
+            if (dev.Paired && !dev.Connected) StartReconnectLoop();
+        }
         if (changed.ContainsKey("Connected") && !dev.Connected)
         {
             Detach();
@@ -305,7 +405,8 @@ public sealed class LinuxContinuityService : IContinuityService
         {
             while (!cts.IsCancellationRequested && Device is { } d)
             {
-                if (_bluez?.Objects.FindDevice(d.Address) is { } dev && !_noBluetooth)
+                // Only a paired phone is dialled: Connect to an unpaired one never succeeds and blocks pairing with it.
+                if (_bluez?.Objects.FindDevice(d.Address) is { } dev && !_noBluetooth && (dev.Paired || dev.Bonded || dev.Connected))
                 {
                     if (dev.Connected) { await AttachAsync().ConfigureAwait(false); return; }
                     try { await _bluez.ConnectDeviceAsync(dev.Path).ConfigureAwait(false); }
@@ -446,7 +547,8 @@ public sealed class LinuxContinuityService : IContinuityService
         if (_calls.Capability.Capability != Runtime.CallCapability.None) features |= PhoneFeatures.Calls;
         var dev = Device is { } pd ? _bluez?.Objects.FindDevice(pd.Address) : null;
         var s = LinuxStatusPolicy.Decide(new LinuxLinkFacts(_bluez is not null && !_noBluetooth, Device is not null, name,
-            dev?.Connected == true, _attached, _ancsResult, _mapIssue, _conflict.ConflictDetected, features));
+            dev?.Connected == true, _attached, _ancsResult, _mapIssue, _conflict.ConflictDetected, features,
+            Paired: dev is null ? _bluez is null || _noBluetooth : dev.Paired || dev.Bonded || dev.Connected));
         s = s with { ModelId = Device is null ? null : _modelId };
         if (s == Status) return;
         Status = s;
@@ -508,9 +610,23 @@ public sealed class LinuxContinuityService : IContinuityService
 [JsonSerializable(typeof(LinuxContinuityService.State))]
 internal sealed partial class LinuxStateJson : JsonSerializerContext;
 
+/// <summary>org.bluez.Error.* of Device1.Pair → what happened (Arg = the error name, for the log and the UI text).</summary>
+public static class PairingErrors
+{
+    public static PairingResult Describe(string? errorName, string? message) => errorName switch
+    {
+        BlueZNames.ErrorAuthenticationCanceled or BlueZNames.ErrorCanceled => new(PairingOutcome.Canceled, "Pairing canceled.", Arg: errorName),
+        BlueZNames.ErrorAuthenticationRejected or BlueZNames.ErrorRejected or BlueZNames.ErrorAuthenticationFailed =>
+            new(PairingOutcome.Rejected, "Pairing was rejected.", PairingDetail.LeRejected, errorName),
+        BlueZNames.ErrorAuthenticationTimeout or BlueZNames.ErrorConnectionAttemptFailed =>
+            new(PairingOutcome.Failed, "The phone did not answer.", PairingDetail.NoResponse, errorName),
+        _ => new(PairingOutcome.Failed, string.IsNullOrEmpty(message) ? errorName ?? "unknown error" : message, PairingDetail.LookupFailed, errorName),
+    };
+}
+
 /// <summary>Inputs for <see cref="LinuxStatusPolicy"/> (pure, unit-tested).</summary>
 public sealed record LinuxLinkFacts(bool BluetoothOn, bool HasDevice, string? DeviceName, bool Connected, bool Attached,
-    GattStartResult AncsResult, PhoneLinkIssue MapIssue, bool Conflict, PhoneFeatures Features);
+    GattStartResult AncsResult, PhoneLinkIssue MapIssue, bool Conflict, PhoneFeatures Features, bool Paired = true);
 
 /// <summary>Turns link facts into the shared <see cref="PhoneLinkStatus"/> (English diagnostics; the app localizes from State/Issue).</summary>
 public static class LinuxStatusPolicy
@@ -521,6 +637,8 @@ public static class LinuxStatusPolicy
         if (!f.BluetoothOn)
             return new(PhoneLinkState.NoBluetooth, "Bluetooth is off", "Turn on Bluetooth in the system settings.", name, PhoneLinkIssue.BluetoothOff);
         if (!f.HasDevice) return PhoneLinkStatus.NotPaired;
+        // Remembered, but the bond is gone (forgotten on either side): "Connecting…" would never end.
+        if (!f.Paired) return PhoneLinkStatus.NotPaired with { DeviceName = name };
         if (f.Conflict)
             return new(PhoneLinkState.Blocked, "Another app is using this iPhone",
                 "Another Bluetooth client on this PC is reading the iPhone's notifications or messages. Close it and try again.",

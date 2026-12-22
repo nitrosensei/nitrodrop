@@ -57,7 +57,7 @@ public sealed class PhoneHub : IAsyncDisposable
     /// <summary>Starts in the background: BlueZ may come up after the session; nothing here may delay file sharing.</summary>
     public void Start(CancellationToken ct)
     {
-        var svc = _svc = new LinuxContinuityService(Path.Combine(_stateDir, "phone.json"), ImportVCards);
+        var svc = _svc = new LinuxContinuityService(Path.Combine(_stateDir, "phone.json"), ImportVCards) { Log = m => Log(m) };
         svc.StatusChanged += s => { Log($"{s.State} {s.Title}"); StatusChanged?.Invoke(); };
         svc.CallCapabilityChanged += _ => StatusChanged?.Invoke();
         svc.NotificationAdded += n => { _ = MirrorAsync(n); NotificationAdded?.Invoke(n); };
@@ -152,18 +152,28 @@ public sealed class PhoneHub : IAsyncDisposable
         var svc = Svc;
         var dev = (await svc.GetPairedPhonesAsync()).FirstOrDefault(p => p.Address == address);
         if (dev != null) { await svc.UseDeviceAsync(dev); return (true, $"{dev.Name} bağlanıyor."); }
-        var found = (await svc.DiscoverPhonesAsync(TimeSpan.FromSeconds(1))).FirstOrDefault(p => p.Address == address)
-                    ?? new PhoneDevice("", "Telefon", address, false);
+        // PairAsync itself looks for the phone (it must answer a search right before pairing).
+        var found = new PhoneDevice("", "Telefon", address, false);
         var r = await svc.PairAsync(found, _prompt!);
-        return (r.Success, r.Outcome switch
-        {
-            PairingOutcome.Paired or PairingOutcome.AlreadyPaired => $"{r.Arg ?? found.Name} eşleştirildi.",
-            PairingOutcome.Rejected => "Eşleştirme reddedildi.",
-            PairingOutcome.Canceled => "Eşleştirme iptal edildi.",
-            PairingOutcome.NotFound => "Telefon bulunamadı. Telefonda Ayarlar → Bluetooth ekranını açık tutup yeniden arayın.",
-            _ => "Telefon yanıt vermedi. Kilidini açıp yaklaştırın ve yeniden deneyin.",
-        });
+        Log($"eşleştirme sonucu: {r.Outcome} ({r.Message}{(r.Arg is { Length: > 0 } a ? ", " + a : "")})");
+        return (r.Success, PairingText(r, found.Name));
     }
+
+    /// <summary>What the settings pane shows after a pairing attempt: the reason and what to do about it.</summary>
+    internal static string PairingText(PairingResult r, string name) => r.Outcome switch
+    {
+        PairingOutcome.Paired or PairingOutcome.AlreadyPaired => $"{r.Arg ?? name} eşleştirildi.",
+        PairingOutcome.Rejected => "Eşleştirme reddedildi.",
+        PairingOutcome.Canceled => "Eşleştirme iptal edildi.",
+        PairingOutcome.NotFound => "Telefon bulunamadı. Telefonda Ayarlar → Bluetooth ekranını açık tutup yeniden arayın.",
+        _ => r.Arg switch
+        {
+            "org.bluez.Error.InProgress" => "Bluetooth bu telefonla başka bir bağlantı kurmakla meşgul. Birkaç saniye bekleyip yeniden deneyin.",
+            "org.bluez.Error.NotReady" => "Bluetooth kapalı. Açıp yeniden deneyin.",
+            _ when r.Detail == PairingDetail.NoResponse => "Telefon yanıt vermedi. Kilidini açıp yaklaştırın ve yeniden deneyin.",
+            _ => $"Eşleştirilemedi: {r.Message}",
+        },
+    };
 
     public async Task UseAsync(ulong address)
     {
