@@ -10,6 +10,32 @@ namespace AirDrop.Tests.Linux;
 /// <summary>angora-drop pieces that run anywhere: radiotap codec, `iw list` verdicts, device kinds, settings file, card MAC.</summary>
 public class NitroDropLinuxTests
 {
+    // ---------------- AirDrop sender advert ----------------
+
+    [Theory]
+    [InlineData("0512402FA2AB000000000314C009D6DC2F814B00", -29, true)]            // iPhone with the AirDrop sheet open
+    [InlineData("1002033B0512402FA2AB000000000314C009D6DC2F814B00", -50, true)]    // behind another Apple item
+    [InlineData("0512402FA2AB000000000314C009D6DC2F814B00", -85, false)]           // a neighbour
+    [InlineData("1006331E8B2C0A48", -30, false)]                                   // ordinary iPhone chatter
+    [InlineData("0512402F", -30, false)]                                           // cut short
+    [InlineData("", -30, false)]
+    public void AirDropListener_KnowsASender(string hex, int rssi, bool sender) =>
+        Assert.Equal(sender, AirDropListener.IsSender(Convert.FromHexString(hex), rssi));
+
+    [Fact]
+    public void SenderWindow_FollowsTheSheet_AndClosesSoonAfterAFile()
+    {
+        var t = new DateTime(2026, 12, 22, 20, 0, 0, DateTimeKind.Utc);
+        var w = new SenderWindow();
+        Assert.True(w.Heard(t));
+        Assert.False(w.Heard(t.AddSeconds(5)));
+        Assert.Equal(t.AddSeconds(35), w.Until);
+        w.Done(t.AddSeconds(10));
+        for (int s = 11; s < 60; s += 3) Assert.False(w.Heard(t.AddSeconds(s)));   // the sheet stays on the screen
+        Assert.Equal(t.AddSeconds(25), w.Until);
+        Assert.True(w.Heard(t.AddSeconds(80)));                                    // a new sheet
+    }
+
     // ---------------- radiotap ----------------
 
     [Fact]

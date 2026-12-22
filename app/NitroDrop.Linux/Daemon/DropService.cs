@@ -100,6 +100,10 @@ public sealed class DropService : IAsyncDisposable
     private DateTime _appleWindowUntil;
     private bool? _wifiCarriesInternet;
     private Timer? _appleTick;
+    // "Herkes (10 dakika)" does not take the card by itself: it listens for an iPhone's open AirDrop sheet over Bluetooth
+    // and opens the link for that long. Without Bluetooth the link stays up for the ten minutes, as before.
+    private AirDropListener? _listener;
+    private readonly SenderWindow _sender = new();
 
     public event Action? StatusChanged;
     public event Action? DevicesChanged;
@@ -132,7 +136,8 @@ public sealed class DropService : IAsyncDisposable
         get
         {
             var until = _appleWindowUntil;
-            if (_everyoneUntil is { } e && e > until) until = e;
+            if (_sender.Until > until) until = _sender.Until;
+            if (_listener is not { Listening: true } && _everyoneUntil is { } e && e > until) until = e;
             return until > DateTime.UtcNow ? until : null;
         }
     }
@@ -203,7 +208,7 @@ public sealed class DropService : IAsyncDisposable
         _settings.Changed += s => { _ = ApplySettingsAsync(); };
         await ApplySettingsAsync();
         _appleTick = new Timer(_ => { if (WantApple(_settings.Current) != _appleApplied) _ = ApplySettingsAsync(); },
-            null, TimeSpan.FromSeconds(15), TimeSpan.FromSeconds(15));
+            null, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(5));
     }
 
     private bool WantApple(DropSettings s)
@@ -221,6 +226,28 @@ public sealed class DropService : IAsyncDisposable
 
     internal static bool IsBusy(DropTransfer t, DateTime now) =>
         t.State == TransferState.Asking || (t.State == TransferState.Running && now - t.Touched < TransferQuiet);
+
+    /// <summary>Listens for AirDrop senders while "Herkes (10 dakika)" is on and the card carries the internet.</summary>
+    private async Task SyncListenerAsync(DropSettings s)
+    {
+        if (!_appleApplied) _wifiCarriesInternet = WifiIsInternet();
+        bool want = s.Enabled && s.AppleRadio && _applied == Visibility.Everyone10Min && _wifiCarriesInternet == true && _radio!.Capability().Capable;
+        if (_listener != null && (!want || !_listener.Listening))
+        {
+            await _listener.DisposeAsync();
+            _listener = null;
+        }
+        if (!want || _listener != null) return;
+        var l = new AirDropListener(OnSenderHeard, Log);
+        if (await l.StartAsync(_cts.Token)) _listener = l;
+    }
+
+    private void OnSenderHeard()
+    {
+        if (!_sender.Heard(DateTime.UtcNow)) return;   // adverts repeat many times a second; the tick closes the window
+        Log("an AirDrop sender is near → Apple link");
+        _ = ApplySettingsAsync();
+    }
 
     /// <summary>The share menu asks for Apple devices: keep the on-demand link up for <paramref name="d"/>.</summary>
     public void RequestAppleWindow(TimeSpan d)
@@ -286,7 +313,11 @@ public sealed class DropService : IAsyncDisposable
         };
         node.AskHandler = (inc, ct) => OnAskAsync(node, link == "apple", inc, ct);
         node.ReceiveProgress += s => OnReceiveProgress(node, s);
-        node.Received += r => _ = OnReceivedAsync(node, r);
+        node.Received += r =>
+        {
+            if (link == "apple") _sender.Done(DateTime.UtcNow);
+            _ = OnReceivedAsync(node, r);
+        };
         node.ReceiveFailed += reason => OnReceiveFailed(node, reason);
         return node;
     }
@@ -328,7 +359,7 @@ public sealed class DropService : IAsyncDisposable
                 foreach (var n in Nodes()) n.Update(computerName: DeviceName);
             }
             foreach (var n in Nodes()) n.Update(receiveDirectory: ReceiveFolder);
-            // Sample "is Wi-Fi the internet?" only while the link is off (while it runs, the card is ours and Wi-Fi is down).
+            await SyncListenerAsync(s);
             bool apple = WantApple(s);
             if (apple != _appleApplied)
             {
@@ -800,6 +831,7 @@ public sealed class DropService : IAsyncDisposable
         _cts.Cancel();
         _everyoneTimer?.Dispose();
         _appleTick?.Dispose();
+        if (_listener != null) await _listener.DisposeAsync();
         if (_phone != null) await _phone.DisposeAsync();
         if (_radio != null) await _radio.DisposeAsync();
         await _apple.SyncAsync();

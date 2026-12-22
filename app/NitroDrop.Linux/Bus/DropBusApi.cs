@@ -211,7 +211,7 @@ public sealed class DropBusApi
             ["apple"] = st.AppleRadio,
             ["apple_durum"] = radio.Phase.ToString().ToLowerInvariant(),
             ["apple_ileti"] = radio.Phase == AppleLinkPhase.Off && st.AppleRadio && _s.AppleOnDemand
-                ? "Wi-Fi internetiniz kesilmesin diye iPhone bağlantısı yalnız gerektiğinde açılır: “Herkes (10 dakika)” seçiliyken ya da Paylaş menüsünde iPhone ararken. O sırada Wi-Fi internet kısa süre kesilir, bitince kendiliğinden geri gelir."
+                ? "Wi-Fi internetiniz kesilmesin diye iPhone bağlantısı yalnız gerektiğinde açılır: “Herkes (10 dakika)” seçiliyken yakındaki bir iPhone paylaşma ekranını açınca ya da Paylaş menüsünde iPhone ararken. O sırada Wi-Fi internet kısa süre kesilir, bitince kendiliğinden geri gelir."
                 : radio.Message,
             ["apple_istege_bagli"] = _s.AppleOnDemand,
             ["apple_bitis"] = (long)(_s.AppleWindowEnd is { } ae ? new DateTimeOffset(ae, TimeSpan.Zero).ToUnixTimeSeconds() : 0),
