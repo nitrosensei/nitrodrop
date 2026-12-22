@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.IO.Compression;
 using System.Net;
 using System.Net.Http.Headers;
@@ -14,12 +15,19 @@ public sealed class AirDropRequestException(string message, int status) : Except
     public int Status { get; } = status;
 }
 
-/// <summary>AirDrop sender: /Discover, /Ask, /Upload against one receiver over a single keep-alive connection.</summary>
+/// <summary>AirDrop sender against one receiver: /Discover on a connection of its own, then /Ask and /Upload on another. One transfer per instance.</summary>
 public sealed class AirDropClient : IDisposable
 {
+    /// <summary>/Discover has its own connection: iOS 27 stops reading a connection once it has answered /Discover, so an
+    /// /Ask sent on the same one is acknowledged by TCP but never seen. /Ask and /Upload share the other connection.</summary>
+    private readonly HttpClient _discover;
     private readonly HttpClient _http;
     private readonly Uri _base;
     private readonly AirDropIdentity _identity;
+    /// <summary>Upper-case UUID that ties /Upload to its /Ask.</summary>
+    public string TransferId { get; } = Guid.NewGuid().ToString().ToUpperInvariant();
+    /// <summary>Send the archive as DVZip instead of gzip (the receiver advertises SupportsDvZip).</summary>
+    public bool UseDvZip { get; init; }
 
     public TimeSpan DiscoverTimeout { get; init; } = TimeSpan.FromSeconds(15);
     /// <summary>The receiver holds /Ask open while its user decides.</summary>
@@ -30,6 +38,15 @@ public sealed class AirDropClient : IDisposable
     {
         _identity = identity ?? new AirDropIdentity();
         binding ??= NetworkBinding.Any;
+        _discover = NewClient(receiver, binding);
+        _http = NewClient(receiver, binding);
+        var host = hostName?.TrimEnd('.') ?? (receiver.AddressFamily == AddressFamily.InterNetworkV6
+            ? $"[{new IPAddress(receiver.Address.GetAddressBytes())}]" : receiver.Address.ToString());
+        _base = new Uri($"https://{host}:{receiver.Port}/");
+    }
+
+    private static HttpClient NewClient(IPEndPoint receiver, NetworkBinding binding)
+    {
         var handler = new SocketsHttpHandler
         {
             // Always connect to the resolved endpoint on our interface; the URI host is cosmetic.
@@ -44,10 +61,7 @@ public sealed class AirDropClient : IDisposable
             PooledConnectionIdleTimeout = TimeSpan.FromSeconds(30),
             UseProxy = false,
         };
-        _http = new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
-        var host = hostName?.TrimEnd('.') ?? (receiver.AddressFamily == AddressFamily.InterNetworkV6
-            ? $"[{new IPAddress(receiver.Address.GetAddressBytes())}]" : receiver.Address.ToString());
-        _base = new Uri($"https://{host}:{receiver.Port}/");
+        return new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
     }
 
     private HttpRequestMessage NewRequest(string path, HttpContent content)
@@ -73,7 +87,8 @@ public sealed class AirDropClient : IDisposable
         var content = new ByteArrayContent(BinaryPlist.Write(body));
         content.Headers.ContentType = new MediaTypeHeaderValue(AirDropConstants.PlistContentType);
         using var req = NewRequest(path, content);
-        using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseContentRead, cts.Token);
+        var http = path == "/Discover" ? _discover : _http;
+        using var resp = await http.SendAsync(req, HttpCompletionOption.ResponseContentRead, cts.Token);
         var bytes = await resp.Content.ReadAsByteArrayAsync(cts.Token);
         Log?.Invoke($"{path} -> {(int)resp.StatusCode}");
         return ((int)resp.StatusCode, bytes);
@@ -118,11 +133,20 @@ public sealed class AirDropClient : IDisposable
             [AirDropConstants.SenderID] = _identity.ServiceId,
             [AirDropConstants.ConvertMediaFormats] = false,
             [AirDropConstants.Items] = links.Select(l => (object)l.AbsoluteUri).ToList(),
+            [AirDropConstants.Files] = new List<object>(),
         };
+        AddTransfer(ask, "links");
         _identity.AddMarkers(ask);
         if (SenderRecordData != null) ask[AirDropConstants.SenderRecordData] = SenderRecordData;
         if (fileIcon != null) ask[AirDropConstants.FileIcon] = fileIcon;
         return ask;
+    }
+
+    /// <summary>The current (iOS 18 and later) form of /Ask names the transfer; without it the upload cannot be matched.</summary>
+    private void AddTransfer(Dictionary<string, object> ask, string type)
+    {
+        ask[AirDropConstants.TransferID] = new Dictionary<string, object> { ["id"] = TransferId };
+        ask[AirDropConstants.TransferType] = new Dictionary<string, object> { [type] = new Dictionary<string, object>() };
     }
 
     /// <summary>Sends a link-only Ask. Returns true if the receiver accepted (the link is then delivered).</summary>
@@ -132,7 +156,7 @@ public sealed class AirDropClient : IDisposable
         return status == 200;
     }
 
-    /// <summary>Builds the /Ask body exactly like OpenDrop's send_ask.</summary>
+    /// <summary>Builds the /Ask body: OpenDrop's keys plus the ones the current form adds (TransferID, TransferType, FileSize).</summary>
     public Dictionary<string, object> BuildAsk(IReadOnlyList<string> paths, byte[]? fileIcon = null)
     {
         var files = paths.Select(p =>
@@ -144,6 +168,8 @@ public sealed class AirDropClient : IDisposable
                 [AirDropConstants.FileType] = UtiTypes.FromPath(p),
                 [AirDropConstants.FileBomPath] = "./" + name,
                 [AirDropConstants.FileIsDirectory] = Directory.Exists(p),
+                [AirDropConstants.FileSize] = SizeOf(p),
+                [AirDropConstants.ShouldConvertMediaFormats] = ConvertMediaFormats,
                 [AirDropConstants.ConvertMediaFormats] = ConvertMediaFormats ? 1L : 0L,
             };
         }).ToList();
@@ -155,7 +181,9 @@ public sealed class AirDropClient : IDisposable
             [AirDropConstants.SenderID] = _identity.ServiceId,
             [AirDropConstants.ConvertMediaFormats] = ConvertMediaFormats,
             [AirDropConstants.Files] = files,
+            [AirDropConstants.Items] = new List<object>(),
         };
+        AddTransfer(ask, "files");
         _identity.AddMarkers(ask);
         if (SenderRecordData != null) ask[AirDropConstants.SenderRecordData] = SenderRecordData;
         // TODO: generate a JPEG2000 thumbnail like OpenDrop does for images (needs an encoder).
@@ -170,10 +198,12 @@ public sealed class AirDropClient : IDisposable
         return status == 200;
     }
 
-    /// <summary>Streams files as gzip'd odc cpio with chunked transfer encoding.</summary>
+    /// <summary>Streams files as compressed odc cpio (DVZip or gzip) with chunked transfer encoding.</summary>
     public async Task UploadAsync(IReadOnlyList<string> paths, IProgress<TransferProgress>? progress = null, CancellationToken ct = default)
     {
-        using var req = NewRequest("/Upload", new CpioGzipContent(paths, progress));
+        using var req = NewRequest("/Upload", new CpioContent(paths, progress, UseDvZip));
+        req.Headers.TryAddWithoutValidation(AirDropConstants.TransferID, TransferId);
+        req.Headers.TryAddWithoutValidation(AirDropConstants.TotalBytes, paths.Sum(SizeOf).ToString(CultureInfo.InvariantCulture));
         using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseContentRead, ct);
         Log?.Invoke($"/Upload -> {(int)resp.StatusCode}");
         if (!resp.IsSuccessStatusCode)
@@ -193,21 +223,55 @@ public sealed class AirDropClient : IDisposable
         return true;
     }
 
+    /// <summary>Bytes of a file, or of everything the archive takes from a folder (links are not followed).</summary>
+    private static long SizeOf(string path) => Entries([path]).Where(e => !e.dir).Sum(e => new FileInfo(e.full).Length);
+
+    /// <summary>What goes into the archive, in order.</summary>
+    private static List<(string full, string name, bool dir)> Entries(IReadOnlyList<string> paths)
+    {
+        var entries = new List<(string full, string name, bool dir)>();
+        foreach (var p in paths)
+        {
+            var full = Path.GetFullPath(p);
+            var top = EntryName(full);
+            if (Directory.Exists(full))
+            {
+                entries.Add((full, top, true));
+                foreach (var e in Directory.EnumerateFileSystemEntries(full, "*", SearchOption.AllDirectories).Order(StringComparer.Ordinal))
+                {
+                    var info = new FileInfo(e);
+                    if (info.Attributes.HasFlag(FileAttributes.ReparsePoint)) continue; // never follow links
+                    var rel = Path.GetRelativePath(full, e).Replace(Path.DirectorySeparatorChar, '/');
+                    entries.Add((e, top + "/" + rel, Directory.Exists(e)));
+                }
+            }
+            else entries.Add((full, top, false));
+        }
+        return entries;
+    }
+
     internal static string EntryName(string path) => Path.GetFileName(Path.TrimEndingDirectorySeparator(Path.GetFullPath(path)));
 
-    public void Dispose() => _http.Dispose();
+    public void Dispose()
+    {
+        _discover.Dispose();
+        _http.Dispose();
+    }
 
-    /// <summary>HttpContent that writes gzip(cpio(files)) on the fly; unknown length → chunked.</summary>
-    private sealed class CpioGzipContent : HttpContent
+    /// <summary>HttpContent that writes the compressed cpio of the files on the fly; unknown length → chunked.</summary>
+    private sealed class CpioContent : HttpContent
     {
         private readonly IReadOnlyList<string> _paths;
         private readonly IProgress<TransferProgress>? _progress;
 
-        public CpioGzipContent(IReadOnlyList<string> paths, IProgress<TransferProgress>? progress)
+        private readonly bool _dvzip;
+
+        public CpioContent(IReadOnlyList<string> paths, IProgress<TransferProgress>? progress, bool dvzip)
         {
+            _dvzip = dvzip;
             _paths = paths;
             _progress = progress;
-            Headers.ContentType = new MediaTypeHeaderValue(AirDropConstants.CpioContentType);
+            Headers.ContentType = new MediaTypeHeaderValue(dvzip ? UploadBody.DvZipContentType : AirDropConstants.CpioContentType);
         }
 
         protected override bool TryComputeLength(out long length)
@@ -221,29 +285,13 @@ public sealed class AirDropClient : IDisposable
 
         protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken ct)
         {
-            var entries = new List<(string full, string name, bool dir)>();
-            foreach (var p in _paths)
-            {
-                var full = Path.GetFullPath(p);
-                var top = EntryName(full);
-                if (Directory.Exists(full))
-                {
-                    entries.Add((full, top, true));
-                    foreach (var e in Directory.EnumerateFileSystemEntries(full, "*", SearchOption.AllDirectories).Order(StringComparer.Ordinal))
-                    {
-                        var info = new FileInfo(e);
-                        if (info.Attributes.HasFlag(FileAttributes.ReparsePoint)) continue; // never follow links
-                        var rel = Path.GetRelativePath(full, e).Replace(Path.DirectorySeparatorChar, '/');
-                        entries.Add((e, top + "/" + rel, Directory.Exists(e)));
-                    }
-                }
-                else entries.Add((full, top, false));
-            }
+            var entries = Entries(_paths);
             long total = entries.Where(e => !e.dir).Sum(e => new FileInfo(e.full).Length);
             long sent = 0;
 
-            await using var gzip = new GZipStream(stream, CompressionLevel.Fastest, leaveOpen: true);
-            await using var cpio = new CpioWriter(gzip, leaveOpen: true);
+            await using Stream packed = _dvzip ? new DvZipWriteStream(stream) : new GZipStream(stream, CompressionLevel.Fastest, leaveOpen: true);
+            await using var cpio = new CpioWriter(packed, leaveOpen: true);
+            await cpio.AddDirectoryAsync(".", DateTime.UtcNow, ct);   // Apple's archives start with the root entry
             foreach (var (full, name, dir) in entries)
             {
                 var entryName = "./" + name; // libarchive/OpenDrop store "./<name>"

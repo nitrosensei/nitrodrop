@@ -33,6 +33,77 @@ public static class UploadBody
 }
 
 /// <summary>
+/// Writes what <see cref="DvZipStream"/> reads: 64 KiB pieces, each compressed on its own, or stored when that does not
+/// make it smaller (photos, videos). Disposing writes the last piece and leaves the inner stream open.
+/// </summary>
+public sealed class DvZipWriteStream(Stream inner) : Stream
+{
+    public const int Piece = 65536;
+
+    private readonly byte[] _buf = new byte[Piece];
+    private readonly byte[] _length = new byte[4];
+    private int _used;
+    private bool _closed;
+
+    public override async ValueTask WriteAsync(ReadOnlyMemory<byte> data, CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(_closed, this);
+        while (data.Length > 0)
+        {
+            int n = Math.Min(data.Length, Piece - _used);
+            data[..n].CopyTo(_buf.AsMemory(_used));
+            _used += n;
+            data = data[n..];
+            if (_used == Piece) await WritePieceAsync(ct);
+        }
+    }
+
+    private async Task WritePieceAsync(CancellationToken ct)
+    {
+        if (_used == 0) return;
+        var z = new MemoryStream(Piece);
+        using (var c = new ZLibStream(z, CompressionLevel.Fastest, leaveOpen: true)) c.Write(_buf, 0, _used);
+        bool stored = z.Length >= _used;
+        var piece = stored ? _buf.AsMemory(0, _used) : z.GetBuffer().AsMemory(0, (int)z.Length);
+        BinaryPrimitives.WriteUInt32BigEndian(_length, (uint)piece.Length | (stored ? 0x8000_0000u : 0));
+        await inner.WriteAsync(_length, ct);
+        await inner.WriteAsync(piece, ct);
+        _used = 0;
+    }
+
+    public override async ValueTask DisposeAsync()
+    {
+        if (_closed) return;
+        _closed = true;
+        await WritePieceAsync(CancellationToken.None);
+        await base.DisposeAsync();
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing && !_closed)
+        {
+            _closed = true;
+            WritePieceAsync(CancellationToken.None).GetAwaiter().GetResult();
+        }
+        base.Dispose(disposing);
+    }
+
+    public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken ct) => WriteAsync(buffer.AsMemory(offset, count), ct).AsTask();
+    public override void Write(byte[] buffer, int offset, int count) => WriteAsync(buffer.AsMemory(offset, count)).AsTask().GetAwaiter().GetResult();
+    public override Task FlushAsync(CancellationToken ct) => inner.FlushAsync(ct);   // a piece is only written when full or at the end
+    public override void Flush() => inner.Flush();
+    public override bool CanRead => false;
+    public override bool CanSeek => false;
+    public override bool CanWrite => true;
+    public override long Length => throw new NotSupportedException();
+    public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+    public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+    public override void SetLength(long value) => throw new NotSupportedException();
+}
+
+/// <summary>
 /// Apple's "dvzip" body: chunks until the end of the stream, each a 4-byte big-endian length followed by that many bytes
 /// of a zlib stream; with the top bit of the length set the bytes are stored as they are. The pieces joined are the cpio.
 /// Format as documented by owly (docs/SPEC.md, DVZ-1..4, MIT). Read-only, forward-only.

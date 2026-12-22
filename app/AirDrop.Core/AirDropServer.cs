@@ -213,7 +213,8 @@ public sealed class AirDropServer : IAsyncDisposable
         var ctype = req.Header("Content-Type") ?? "";
         // Logged before any check: a refused upload is only "AirDrop failed" on the phone, so the reason must be here.
         Log?.Invoke($"Upload start: Content-Type={(ctype.Length == 0 ? "-" : ctype)} Content-Length={req.Header("Content-Length") ?? "-"} " +
-                    $"Transfer-Encoding={req.Header("Transfer-Encoding") ?? "-"} Expect={req.Header("Expect") ?? "-"}");
+                    $"Transfer-Encoding={req.Header("Transfer-Encoding") ?? "-"} Expect={req.Header("Expect") ?? "-"} " +
+                    $"TotalBytes={req.Header(AirDropConstants.TotalBytes) ?? "-"} TransferID={(req.Header(AirDropConstants.TransferID) is null ? "-" : "var")}");
         var from = req.RemoteEndPoint.Address;
         if (!_approved.TryRemove(from, out var approval) || approval.expires < DateTime.UtcNow)
         {

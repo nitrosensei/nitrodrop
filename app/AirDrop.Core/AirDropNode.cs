@@ -301,7 +301,10 @@ public sealed class AirDropNode : IAsyncDisposable
         peer = p;
         AirDropPeer ep;
         lock (t) ep = t.Endpoint;
-        return new AirDropClient(ep.EndPoint, _identity, _o.Binding, ep.HostName);
+        return new AirDropClient(ep.EndPoint, _identity, _o.Binding, ep.HostName)
+        {
+            UseDvZip = ep.Flags.HasFlag(AirDropReceiverFlags.SupportsDvZip),
+        };
     }
 
     /// <summary>Discover → Ask → Upload. Declined = the receiver said no. Throws on network/protocol failure.</summary>

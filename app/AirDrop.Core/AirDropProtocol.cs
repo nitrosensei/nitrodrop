@@ -52,6 +52,14 @@ public static class AirDropConstants
     public const string BundleID = nameof(BundleID);
     public const string ConvertMediaFormats = nameof(ConvertMediaFormats);
     public const string Files = nameof(Files);
+    public const string FileSize = nameof(FileSize);
+    public const string ShouldConvertMediaFormats = nameof(ShouldConvertMediaFormats);
+    /// <summary>Dictionary {"id": uuid} in /Ask; the plain uuid as a header of /Upload. Ties the two together.</summary>
+    public const string TransferID = nameof(TransferID);
+    /// <summary>{"files": {}} or {"links": {}}.</summary>
+    public const string TransferType = nameof(TransferType);
+    /// <summary>/Upload header: sum of the file sizes. iOS 27 drops an upload without it.</summary>
+    public const string TotalBytes = nameof(TotalBytes);
     public const string Items = nameof(Items);
     public const string FileIcon = nameof(FileIcon);
     public const string FileName = nameof(FileName);
