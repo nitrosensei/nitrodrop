@@ -167,11 +167,14 @@ public sealed class PhoneBusApi
     {
         try
         {
-            using var w = _bus.GetMessageWriter();
-            w.WriteSignalHeader(null, DropBusApi.ObjPath, Iface, member, sig);
-            var writer = w;
-            body?.Invoke(ref writer);
-            _bus.TrySendMessage(writer.CreateMessage());
+            var w = _bus.GetMessageWriter();   // not copied: see DBusExport
+            try
+            {
+                w.WriteSignalHeader(null, DropBusApi.ObjPath, Iface, member, sig);
+                body?.Invoke(ref w);
+                _bus.TrySendMessage(w.CreateMessage());
+            }
+            finally { w.Dispose(); }
         }
         catch (Exception e) when (e is DBusConnectionException or ObjectDisposedException) { _log?.Invoke($"signal {member}: {e.Message}"); }
     }

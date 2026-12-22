@@ -180,15 +180,14 @@ public sealed class DropBusApi
     {
         try
         {
-            using var w = _bus.GetMessageWriter();
-            w.WriteSignalHeader(null, ObjPath, Iface, member, sig);
-            if (body != null)
+            var w = _bus.GetMessageWriter();   // not copied: see DBusExport
+            try
             {
-                var writer = w;
-                body(ref writer);
-                _bus.TrySendMessage(writer.CreateMessage());
+                w.WriteSignalHeader(null, ObjPath, Iface, member, sig);
+                body?.Invoke(ref w);
+                _bus.TrySendMessage(w.CreateMessage());
             }
-            else _bus.TrySendMessage(w.CreateMessage());
+            finally { w.Dispose(); }
         }
         catch (Exception e) when (e is DBusConnectionException or ObjectDisposedException) { _log?.Invoke($"signal {member}: {e.Message}"); }
     }

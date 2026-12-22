@@ -18,6 +18,17 @@ using NitroDrop.Linux.Radio;
 using Nitro.Awdl.Linux;
 using Tmds.DBus.Protocol;
 
+// Without this an unknown option such as --help quietly started a second session daemon.
+if (args.Any(a => a is "--help" or "-h" or "--yardim"))
+{
+    Console.WriteLine("angora-drop [oturum | radyo | yetenek | doktor [--liste]]\n" +
+        "  oturum   oturum hizmeti (varsayılan; systemctl --user ... angora-drop)\n" +
+        "  radyo    iPhone/Mac bağlantısının Wi-Fi yardımcısı (sistem hizmeti)\n" +
+        "  yetenek  bu bilgisayarın Wi-Fi kartının neyi desteklediği\n" +
+        "  doktor   kart, Bluetooth, hizmet ve ağ denetimi");
+    return 0;
+}
+
 var role = args.Length > 0 && !args[0].StartsWith("--", StringComparison.Ordinal) ? args[0] : "oturum";
 string? Opt(string name)
 {
@@ -31,7 +42,8 @@ void Log(string m) => Console.Error.WriteLine($"{DateTime.Now:HH:mm:ss.fff} {m}"
 var stop = new CancellationTokenSource();   // never disposed: ProcessExit may fire after Main returns
 Console.CancelKeyPress += (_, e) => { e.Cancel = true; stop.Cancel(); };
 AppDomain.CurrentDomain.ProcessExit += (_, _) => stop.Cancel();
-System.Runtime.InteropServices.PosixSignalRegistration.Create(System.Runtime.InteropServices.PosixSignal.SIGTERM, c => { c.Cancel = true; stop.Cancel(); });
+// Kept in a variable: an unreferenced registration is garbage collected, and SIGTERM then kills us without a goodbye.
+using var term = System.Runtime.InteropServices.PosixSignalRegistration.Create(System.Runtime.InteropServices.PosixSignal.SIGTERM, c => { c.Cancel = true; stop.Cancel(); });
 
 switch (role)
 {

@@ -110,10 +110,15 @@ public sealed class DBusExport : IPathMethodHandler
             if (context.NoReplyExpected) return;
             if (result is { } r)
             {
-                using var w = context.CreateReplyWriter(r.Signature);
-                var writer = w;
-                r.Write(ref writer);
-                context.Reply(writer.CreateMessage());
+                // One writer, never a copy: it is a struct, and disposing a copy after CreateMessage gave the buffer of a
+                // reply still waiting to be sent back to the pool ("Cannot advance before acquiring memory").
+                var w = context.CreateReplyWriter(r.Signature);
+                try
+                {
+                    r.Write(ref w);
+                    context.Reply(w.CreateMessage());
+                }
+                finally { w.Dispose(); }
             }
             else
             {
