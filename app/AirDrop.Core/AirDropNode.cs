@@ -310,12 +310,35 @@ public sealed class AirDropNode : IAsyncDisposable
     {
         foreach (var p in paths)
             if (!File.Exists(p) && !Directory.Exists(p)) throw new FileNotFoundException("Not found", p);
-        using var client = ClientFor(peerId, out _);
-        var d = await client.DiscoverAsync(ct: ct);
-        if (!d.IsDiscoverable) throw new AirDropRequestException("Receiver is not discoverable", 200);
+        // An iPhone restarts its AirDrop receiver now and then (new service id, new port, same address) and resets
+        // the open /Ask. Nothing was accepted yet, so ask once more under the new id instead of failing.
+        AirDropClient? client = null;
+        try
+        {
+        for (int attempt = 1; ; attempt++)
+        {
+            client = ClientFor(peerId, out var peer);
+            client.Log = m => _o.Log?.Invoke($"send {peerId}: {m}");
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            _o.Log?.Invoke($"send {peerId}: asking {peer.Endpoint.EndPoint} (attempt {attempt})");
+            try
+            {
+                var d = await client.DiscoverAsync(ct: ct);
+                if (!d.IsDiscoverable) throw new AirDropRequestException("Receiver is not discoverable", 200);
+                if (!await client.AskAsync(paths, ct: ct)) return NodeSendResult.Declined;
+                break;
+            }
+            catch (Exception e) when (attempt == 1 && !ct.IsCancellationRequested && e is HttpRequestException or IOException)
+            {
+                _o.Log?.Invoke($"send {peerId}: connection lost before an answer after {clock.Elapsed.TotalSeconds:0.0} s ({e.GetBaseException().Message})");
+                client.Dispose();
+                client = null;
+                if (await SamePeerAsync(peer, ct) is not { } again) throw;
+                peerId = again;
+            }
+        }
         // Sender-side media conversion: we cannot transcode HEIC/HEVC, so originals are sent even when the
         // receiver lacks HEIF support (MediaCapabilities.SupportsHeif(d.MediaCapabilitiesJson) == false).
-        if (!await client.AskAsync(paths, ct: ct)) return NodeSendResult.Declined;
 
         long total = TotalSize(paths);
         var meter = new ThroughputMeter();
@@ -329,6 +352,33 @@ public sealed class AirDropNode : IAsyncDisposable
         await client.UploadAsync(paths, inner, ct);
         progress?.Report(new TransferStatus(Math.Max(last, total), total, meter.BytesPerSecond));
         return NodeSendResult.Delivered;
+        }
+        finally { client?.Dispose(); }
+    }
+
+    /// <summary>How long a send waits for a receiver that went away before answering to announce itself again.</summary>
+    public TimeSpan ReturnWait { get; init; } = TimeSpan.FromSeconds(20);
+
+    /// <summary>
+    /// The id under which <paramref name="old"/> is reachable now. The address must be unchanged, not just the name:
+    /// a name is free to copy, and the files must not go to somebody else.
+    /// </summary>
+    private async Task<string?> SamePeerAsync(NodePeer old, CancellationToken ct)
+    {
+        var until = DateTime.UtcNow + ReturnWait;
+        while (DateTime.UtcNow < until)
+        {
+            await Task.Delay(500, ct);
+            foreach (var (id, t) in _peers)
+            {
+                NodePeer? p; AirDropPeer ep;
+                lock (t) { p = t.Peer; ep = t.Endpoint; }
+                if (p == null || !ep.EndPoint.Address.Equals(old.Endpoint.EndPoint.Address) || p.Name != old.Name) continue;
+                if (id.Equals(old.Id, StringComparison.OrdinalIgnoreCase) && ep.EndPoint.Port == old.Endpoint.EndPoint.Port) continue;
+                return id;
+            }
+        }
+        return null;
     }
 
     /// <summary>Link share: Ask with Items=[url], no Upload.</summary>
