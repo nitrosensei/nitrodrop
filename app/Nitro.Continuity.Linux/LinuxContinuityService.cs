@@ -435,7 +435,14 @@ public sealed class LinuxContinuityService : IContinuityService
                 if (_bluez?.Objects.FindDevice(d.Address) is { } dev && !_noBluetooth && (dev.Paired || dev.Bonded || dev.Connected))
                 {
                     if (dev.Connected) { await AttachAsync().ConfigureAwait(false); return; }
-                    try { await _bluez.ConnectDeviceAsync(dev.Path).ConfigureAwait(false); }
+                    // Connect uses the radio the phone was last seen on; for LE it waits 20-40 s for an iPhone that never
+                    // advertises there. A classic profile (call audio, else music) always goes over the right radio.
+                    try
+                    {
+                        if (dev.HasUuid(Bluetooth.BluetoothUuids.HandsFreeAudioGateway))
+                            await _bluez.ConnectProfileAsync(dev.Path, Bluetooth.BluetoothUuids.FromShort(Bluetooth.BluetoothUuids.HandsFreeAudioGateway)).ConfigureAwait(false);
+                        else await _bluez.ConnectDeviceAsync(dev.Path).ConfigureAwait(false);
+                    }
                     catch (Exception e) { LastError = $"Connect: {e.Message}"; }
                 }
                 try { await Task.Delay(_backoff.Next(), cts.Token).ConfigureAwait(false); } catch (OperationCanceledException) { return; }
@@ -457,12 +464,20 @@ public sealed class LinuxContinuityService : IContinuityService
             {
                 if (!dev.ServicesResolved)
                     await _bluez.WaitForAsync(s => s.GetDevice(path) is { ServicesResolved: true } or { Connected: false }, TimeSpan.FromSeconds(15)).ConfigureAwait(false);
-                _ancsResult = await Safe(() => _ancs.StartAsync(path), GattStartResult.Failed).ConfigureAwait(false);
+                // The phone is linked but its notification database is not open (it came back for music or calls only).
+                if (_bluez.Objects.GetDevice(path) is { Connected: true, ServicesResolved: false })
+                {
+                    try { await _bluez.ConnectDeviceAsync(path).WaitAsync(TimeSpan.FromSeconds(20)).ConfigureAwait(false); }
+                    catch (Exception e) { LastError = $"Connect (notifications): {e.Message}"; }
+                    await _bluez.WaitForAsync(s => s.GetDevice(path) is { ServicesResolved: true } or { Connected: false }, TimeSpan.FromSeconds(8)).ConfigureAwait(false);
+                }
+                // A characteristic remembered from the last link may never answer: one silent call held the whole phone link.
+                _ancsResult = await Safe(() => _ancs.StartAsync(path).WaitAsync(TimeSpan.FromSeconds(10)), GattStartResult.Unreachable).ConfigureAwait(false);
                 if (_ancsResult != GattStartResult.Ok) LastError = _ancs.LastError ?? LastError;
             }
-            if (!_ams.IsRunning) _amsOk = await Safe(() => _ams.StartAsync(path), GattStartResult.Failed).ConfigureAwait(false) == GattStartResult.Ok;
+            if (!_ams.IsRunning) _amsOk = await Safe(() => _ams.StartAsync(path).WaitAsync(TimeSpan.FromSeconds(10)), GattStartResult.Failed).ConfigureAwait(false) == GattStartResult.Ok;
             _calls.SetLink(true, _ancsResult == GattStartResult.Ok);
-            if (_modelId is null && await LinuxDeviceInfoReader.ReadModelNumberAsync(_bluez, path).ConfigureAwait(false) is { } model && Device is { } d)
+            if (_modelId is null && await Safe(() => LinuxDeviceInfoReader.ReadModelNumberAsync(_bluez, path).WaitAsync(TimeSpan.FromSeconds(5)), null).ConfigureAwait(false) is { } model && Device is { } d)
             {
                 _modelId = model;
                 SaveState(new State(d.Address, d.Name, path, model));
