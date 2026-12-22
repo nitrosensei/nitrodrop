@@ -180,11 +180,18 @@ public sealed class LinuxContinuityService : IContinuityService
         if (_bluez?.Objects.DefaultAdapter is not { Powered: true } adapter) return [];
         try { await _bluez.SetDiscoveryTransportAsync(adapter.Path, "bredr").ConfigureAwait(false); } catch (Exception) { }
         await _bluez.StartDiscoveryAsync(adapter.Path).ConfigureAwait(false);
-        try { await Task.Delay(timeout, ct).ConfigureAwait(false); }
+        // Only phones that answer this search (BlueZ gives them an RSSI until it ends) or are paired: BlueZ also remembers
+        // phones from long ago, under the same name, and pairing with one of those cannot work.
+        List<BlueZDevice> seen = [];
+        try
+        {
+            await Task.Delay(timeout, ct).ConfigureAwait(false);
+            seen = _bluez.Objects.Devices.Where(d => d.AdapterPath == adapter.Path && d.LooksLikeIphone && (d.Rssi is not null || d.Paired || d.Bonded)).ToList();
+        }
         catch (OperationCanceledException) { }
         finally { try { await _bluez.StopDiscoveryAsync(adapter.Path).ConfigureAwait(false); } catch (Exception) { } }
-        return _bluez.Objects.Devices.Where(d => d.AdapterPath == adapter.Path && d.LooksLikeIphone)
-                     .OrderByDescending(d => d.Rssi ?? short.MinValue).Select(d => d.ToPhoneDevice()).ToList();
+        Log?.Invoke($"search: {seen.Count} phone(s) answered or paired");
+        return seen.OrderByDescending(d => d.Rssi ?? short.MinValue).Select(d => d.ToPhoneDevice()).ToList();
     }
 
     /// <summary>Device1.Pair with our agent answering the confirmation through <paramref name="prompt"/>; then Trusted=true.</summary>
