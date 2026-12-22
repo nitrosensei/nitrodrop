@@ -85,11 +85,20 @@ public sealed class LinuxCallService
     private void OnPipeWireCall(PhoneCallInfo info)
     {
         PhoneCallInfo? before;
+        List<PhoneCallInfo> replaced = [];
         lock (_lock)
         {
+            // Hands-Free came late: its call (with audio) takes the place of the one shown from the notification.
+            if (info.State != CallState.Ended)
+                foreach (var a in _calls.Values.Where(c => c.Source == CallSource.Ancs && c.State == CallState.Ringing).ToList())
+                {
+                    _calls.Remove(a.Id);
+                    replaced.Add(a with { State = CallState.Ended });
+                }
             _calls.TryGetValue(info.Id, out before);
             if (info.State == CallState.Ended) _calls.Remove(info.Id); else _calls[info.Id] = info;
         }
+        foreach (var a in replaced) CallUpdated?.Invoke(a);
         CallUpdated?.Invoke(info);
         if (info.State == CallState.Ended)
         {
@@ -115,7 +124,28 @@ public sealed class LinuxCallService
                     n.Date is { } d ? new DateTimeOffset(d) : DateTimeOffset.Now, TimeSpan.Zero));
             return;
         }
-        if (!n.IsIncomingCall || Capability.Capability == CallCapability.FullAudio) return;
+        if (!n.IsIncomingCall) return;
+        if (Capability.Capability == CallCapability.FullAudio)
+        {
+            // Normally the same call also arrives over Hands-Free, with audio. A call relayed from another iPhone ("Calls on
+            // Other Devices") may only show up as a notification: ring for it when Hands-Free stays silent.
+            lock (_lock) _awaitingHandsFree.Add(n.Uid);
+            _ = Task.Delay(HandsFreeGrace).ContinueWith(_ =>
+            {
+                lock (_lock)
+                    if (!_awaitingHandsFree.Remove(n.Uid) || _calls.Values.Any(c => c.Source != CallSource.Ancs)) return;
+                RingFromAncs(n);
+            }, TaskScheduler.Default);
+            return;
+        }
+        RingFromAncs(n);
+    }
+
+    internal TimeSpan HandsFreeGrace { get; init; } = TimeSpan.FromSeconds(2);
+    private readonly HashSet<uint> _awaitingHandsFree = [];
+
+    private void RingFromAncs(PhoneNotification n)
+    {
         string id = AncsCallId(n.Uid);
         PhoneCallInfo info;
         lock (_lock)
@@ -139,6 +169,7 @@ public sealed class LinuxCallService
         PhoneCallInfo? ended = null;
         lock (_lock)
         {
+            _awaitingHandsFree.Remove(n.Uid);
             var id = AncsCallId(n.Uid);
             if (_calls.TryGetValue(id, out var c) && c.State == CallState.Ringing)
             {
